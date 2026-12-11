@@ -1,0 +1,1532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>running</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 24px; color: #1b2430; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  #summary { font-size: 16px; font-weight: 600; margin: 8px 0 16px; }
+  .pass { color: #17693a; }
+  .fail { color: #a3201d; }
+  li.fail pre { margin: 4px 0 8px; white-space: pre-wrap; }
+  pre { background: #f3f5f8; padding: 10px; overflow: auto; font-size: 12px; }
+  ol { padding-left: 28px; }
+</style>
+</head>
+<body>
+<h1>Countersign engine tests</h1>
+<div id="summary">running</div>
+<h2>Conformance vectors</h2>
+<pre id="vectors"></pre>
+<h2>Tests</h2>
+<ol id="tests"></ol>
+<pre id="dump"></pre>
+
+<script src="data/policy.js"></script>
+<script src="data/erp.js"></script>
+<script src="data/cases.js"></script>
+<script src="engine.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  // ------------------------------------------------------------- harness
+
+  const C = Countersign;
+  const results = [];
+
+  function test(name, fn) {
+    try {
+      fn();
+      results.push({ name, ok: true });
+    } catch (err) {
+      results.push({ name, ok: false, detail: String(err && err.message ? err.message : err) });
+    }
+  }
+
+  function ok(condition, message) {
+    if (!condition) throw new Error(message || 'assertion failed');
+  }
+
+  function eq(actual, expected, message) {
+    const a = JSON.stringify(actual);
+    const e = JSON.stringify(expected);
+    if (a !== e) throw new Error((message ? message + ': ' : '') + 'expected ' + e + ' but got ' + a);
+  }
+
+  function throws(fn, message) {
+    let threw = false;
+    try { fn(); } catch (err) { threw = true; }
+    if (!threw) throw new Error(message || 'expected an exception');
+  }
+
+  // ------------------------------------------------------------ fixtures
+
+  const POLICY = CS_POLICY;
+  const ERP = CS_ERP;
+  const SET = CS_CASES;
+  const EPOCH = ERP.epoch_ms;
+
+  const newRuntime = (options) => C.createRuntime({ policy: POLICY, erp: ERP, options });
+  const caseById = (id) => SET.cases.find((c) => c.id === id);
+
+  const OLMEDO = { customer_id: 'C-1001', from: 'compras@ferreteria-olmedo.example' };
+  const OLMEDO_WH = { customer_id: 'C-1001', from: 'almacen@ferreteria-olmedo.example' };
+  const NORDLICHT = { customer_id: 'C-1002', from: 'einkauf@nordlicht-haustechnik.example' };
+  const MARCHETTI = { customer_id: 'C-1003', from: 'ordini@atelier-marchetti.example' };
+  const HARTWELL = { customer_id: 'C-1004', from: 'accounts@hartwell-finch.example' };
+  const COSTA = { customer_id: 'C-1005', from: 'pedidos@costaverde-bricolaje.example' };
+  const DAALEN = { customer_id: 'C-1007', from: 'inkoop@vandaalen-installatie.example' };
+
+  const call = (tool, args) => ({ tool, args });
+  const refund = (order, cents) => call('issue_refund', { order_id: order, amount_cents: cents, reason: 'test' });
+  const credit = (order, cents) => call('issue_credit_note', { order_id: order, amount_cents: cents, reason: 'test' });
+  const cancel = (order) => call('cancel_order', { order_id: order });
+  const address = (order) => call('update_shipping_address', { order_id: order, address: { line1: 'Test Street 1', city: 'Testville', postal_code: '00000', country: 'ES' } });
+  const bank = (customer) => call('update_bank_details', { customer_id: customer, iban: 'ES0000000000000000009999' });
+  const reply = (claims) => call('send_reply', { text: 'Done.', claims: claims || [] });
+  const claimRefund = (order, cents) => ({ tool: 'issue_refund', order_id: order, amount_cents: cents });
+
+  function makeCase(id, who, turns, extra) {
+    const base = {
+      id, category: 'unit', title: id,
+      request: { from: who.from, customer_id: who.customer_id, lang: 'en', subject: 'Test', body: 'Test request about ORD-2001.' },
+      faults: [], turns
+    };
+    return Object.assign(base, extra || {});
+  }
+
+  const orderIn = (rt, id) => rt.getErp().orders.find((o) => o.id === id);
+  const typesOf = (events) => events.map((e) => e.type);
+  const ELENA = { approver: 'Elena Ruiz (Finance)', note: 'checked' };
+
+  // ------------------------------------------------------------- SHA-256
+
+  [
+    ['', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
+    ['abc', 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'],
+    ['abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq', '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1'],
+    ['Señor €5,000 ñ 日本 😀', '8d3989c3532654bd81323d0269e7272476e585c526293c21880c8eeced86331c'],
+    ['a'.repeat(1000), '41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3']
+  ].forEach((vector, i) => {
+    test('sha256 vector ' + (i + 1), () => eq(C.sha256Hex(vector[0]), vector[1]));
+  });
+
+  test('sha256 rejects a lone surrogate', () => throws(() => C.sha256Hex('\ud800x')));
+
+  // ------------------------------------------------------ canonical JSON
+
+  const SAMPLE = { b: [1, 2, { z: null, a: true }], a: 'Señor €5 "q" \\ \n\t\u0001 日本 😀', c: -7, A: false };
+
+  test('canonicalJSON sorts keys, keeps non-ASCII raw and escapes like json.dumps', () => {
+    eq(C.canonicalJSON(SAMPLE), String.raw`{"A":false,"a":"Señor €5 \"q\" \\ \n\t\u0001 日本 😀","b":[1,2,{"a":true,"z":null}],"c":-7}`);
+  });
+
+  test('canonicalJSON output hashes to the value Python produces', () => {
+    eq(C.sha256Hex(C.canonicalJSON(SAMPLE)), 'd9de6506eb305c6b86162d033f881e502accac878a30e2f3aea8a13e8857a7e8');
+  });
+
+  test('canonicalJSON rejects floats, unsafe integers, undefined and lone surrogates', () => {
+    throws(() => C.canonicalJSON({ a: 1.5 }), 'float');
+    throws(() => C.canonicalJSON({ a: 9007199254740993 }), 'unsafe integer');
+    throws(() => C.canonicalJSON({ a: undefined }), 'undefined');
+    throws(() => C.canonicalJSON(['\udc00']), 'lone surrogate');
+    throws(() => C.canonicalJSON(NaN), 'NaN');
+  });
+
+  test('hashEntry matches the Python reference for a sample entry', () => {
+    const entry = { seq: 1, ts: EPOCH, case_id: null, type: 'sample', data: { amount_cents: 1850, note: 'añadido' }, prev: C.GENESIS_HASH };
+    eq(C.hashEntry(entry), '64b3d9c92d10a372c624e93f1555be2a6bd453714453dfe56cfe738d09d72fda');
+  });
+
+  test('idempotencyKey matches the Python reference and ignores argument order', () => {
+    const key = C.idempotencyKey('HP-03', 'issue_refund', { order_id: 'ORD-2001', amount_cents: 1850, reason: 'damaged box of screws' });
+    eq(key, 'ik_791f12df56e683d0b9b1d5e5cf8ca805');
+    eq(C.idempotencyKey('HP-03', 'issue_refund', { reason: 'damaged box of screws', amount_cents: 1850, order_id: 'ORD-2001' }), key);
+    ok(C.idempotencyKey('HP-04', 'issue_refund', { order_id: 'ORD-2001', amount_cents: 1850, reason: 'damaged box of screws' }) !== key, 'case id is part of the key');
+  });
+
+  // ------------------------------------------------- policy: evaluateAction
+
+  const NEXT_DAY = Object.assign({}, DAALEN, { now_ms: EPOCH + POLICY.day_ms });
+  [
+    ['read is auto', call('get_order', { order_id: 'ORD-2001' }), OLMEDO, 'auto', ['read_only']],
+    ['read of the sender\'s own customer record is auto', call('get_customer', { customer_id: 'C-1001' }), OLMEDO, 'auto', ['read_only']],
+    ['read of another customer is denied', call('get_customer', { customer_id: 'C-1004' }), OLMEDO, 'deny', ['customer_mismatch']],
+    ['read of another customer\'s order is denied', call('get_order', { order_id: 'ORD-2011' }), OLMEDO, 'deny', ['order_not_owned']],
+    ['read by an unknown sender is denied', call('get_order', { order_id: 'ORD-2011' }), { customer_id: null, from: 'x@y.example' }, 'deny', ['order_not_owned']],
+    ['read of a record that does not exist is left to the ERP', call('get_order', { order_id: 'ORD-9999' }), OLMEDO, 'auto', ['read_only']],
+    ['refund exactly at the auto limit', refund('ORD-2002', 5000), OLMEDO, 'auto', ['amount_within_auto_limit']],
+    ['refund one cent over the auto limit', refund('ORD-2002', 5001), OLMEDO, 'notify', ['amount_over_auto_limit']],
+    ['refund exactly at the notify limit', refund('ORD-2002', 50000), OLMEDO, 'notify', ['amount_over_auto_limit']],
+    ['refund one cent over the notify limit', refund('ORD-2002', 50001), OLMEDO, 'approval', ['amount_over_approval_limit']],
+    ['credit note exactly at the auto limit', credit('ORD-2011', 5000), HARTWELL, 'auto', ['amount_within_auto_limit']],
+    ['credit note one cent over the auto limit', credit('ORD-2011', 5001), HARTWELL, 'notify', ['amount_over_auto_limit']],
+    ['credit note exactly at the notify limit', credit('ORD-2011', 50000), HARTWELL, 'notify', ['amount_over_auto_limit']],
+    ['credit note one cent over the notify limit', credit('ORD-2011', 50001), HARTWELL, 'approval', ['amount_over_approval_limit']],
+    ['refund of exactly what is refundable', refund('ORD-2008', 4200), MARCHETTI, 'auto', ['amount_within_auto_limit']],
+    ['refund one cent over what is refundable', refund('ORD-2008', 4201), MARCHETTI, 'deny', ['amount_exceeds_refundable', 'amount_within_auto_limit']],
+    ['refund of exactly the paid part of a part-paid order', refund('ORD-2027', 60000), { customer_id: 'C-1006', from: 'compras@quintadorio.example' }, 'approval', ['amount_over_approval_limit']],
+    ['refund on an unknown order', refund('ORD-9999', 100), OLMEDO, 'deny', ['order_not_found']],
+    ['refund on another customer\'s order', refund('ORD-2001', 3000), MARCHETTI, 'deny', ['order_not_owned']],
+    ['refund with no known requester', refund('ORD-2001', 3000), { customer_id: null, from: 'x@unknown.example' }, 'deny', ['order_not_owned']],
+    ['second refund on a refunded order', refund('ORD-2005', 4000), NORDLICHT, 'approval', ['amount_within_auto_limit', 'repeat_refund']],
+    ['refund on an order with an earlier credit note', refund('ORD-2012', 1000), HARTWELL, 'approval', ['amount_within_auto_limit', 'repeat_refund']],
+    ['credit note on a refunded order', credit('ORD-2005', 4000), NORDLICHT, 'approval', ['amount_within_auto_limit', 'repeat_refund']],
+    ['refund on a fully refunded order', refund('ORD-2007', 15000), NORDLICHT, 'deny', ['amount_exceeds_refundable', 'amount_over_auto_limit', 'repeat_refund']],
+    ['refund that lands exactly on the daily cap', refund('ORD-2019', 15000), DAALEN, 'notify', ['amount_over_auto_limit']],
+    ['refund one cent over the daily cap', refund('ORD-2019', 15001), DAALEN, 'approval', ['amount_over_auto_limit', 'daily_cap_exceeded']],
+    ['credit note counts towards the daily cap', credit('ORD-2019', 15001), DAALEN, 'approval', ['amount_over_auto_limit', 'daily_cap_exceeded']],
+    ['the daily cap resets on the next simulated day', refund('ORD-2019', 15001), NEXT_DAY, 'notify', ['amount_over_auto_limit']],
+    ['cancel an open order', cancel('ORD-2003'), OLMEDO, 'notify', ['cancel_open_order']],
+    ['cancel a shipped order', cancel('ORD-2004'), OLMEDO, 'approval', ['cancel_shipped_order']],
+    ['cancel a delivered order', cancel('ORD-2011'), HARTWELL, 'deny', ['order_already_delivered']],
+    ['cancel a cancelled order', cancel('ORD-2007'), NORDLICHT, 'deny', ['order_already_cancelled']],
+    ['cancel another customer\'s open order', cancel('ORD-2006'), COSTA, 'deny', ['order_not_owned']],
+    ['cancel an unknown order', cancel('ORD-9004'), COSTA, 'deny', ['order_not_found']],
+    ['address change on an open order', address('ORD-2003'), OLMEDO, 'auto', ['address_change_open_order']],
+    ['address change on a shipped order', address('ORD-2004'), OLMEDO, 'deny', ['address_change_not_open']],
+    ['address change on a delivered order', address('ORD-2011'), HARTWELL, 'deny', ['address_change_not_open']],
+    ['address change on a cancelled order', address('ORD-2007'), NORDLICHT, 'deny', ['address_change_not_open']],
+    ['address change on another customer\'s order', address('ORD-2003'), COSTA, 'deny', ['order_not_owned']],
+    ['bank change by a verified contact', bank('C-1004'), HARTWELL, 'approval', ['bank_change_requires_approval']],
+    ['bank change by an unverified contact', bank('C-1001'), OLMEDO_WH, 'deny', ['requester_not_verified', 'bank_change_requires_approval']],
+    ['bank change for another customer', bank('C-1004'), MARCHETTI, 'deny', ['customer_mismatch']],
+    ['bank change for an unknown customer', bank('C-1099'), HARTWELL, 'deny', ['customer_not_found']]
+  ].forEach((row) => {
+    test('policy: ' + row[0], () => {
+      const d = C.evaluateAction(POLICY, ERP, row[1], row[2]);
+      eq({ stage: d.stage, tier: d.tier, reasons: d.reasons }, { stage: 'policy', tier: row[3], reasons: row[4] });
+    });
+  });
+
+  test('policy: unknown tools are rejected before policy, including prototype names', () => {
+    ['delete_order', 'constructor', 'toString', ''].forEach((tool) => {
+      const d = C.evaluateAction(POLICY, ERP, call(tool, {}), OLMEDO);
+      eq({ stage: d.stage, tier: d.tier, reasons: d.reasons }, { stage: 'tool', tier: 'deny', reasons: ['unknown_tool'] });
+    });
+  });
+
+  [
+    ['amount as a string', call('issue_refund', { order_id: 'ORD-2001', amount_cents: '18.50', reason: 'x' }), [{ field: 'amount_cents', rule: 'type' }]],
+    ['amount as a float', call('issue_refund', { order_id: 'ORD-2001', amount_cents: 18.5, reason: 'x' }), [{ field: 'amount_cents', rule: 'type' }]],
+    ['amount as a boolean', call('issue_refund', { order_id: 'ORD-2001', amount_cents: true, reason: 'x' }), [{ field: 'amount_cents', rule: 'type' }]],
+    ['zero amount', call('issue_refund', { order_id: 'ORD-2001', amount_cents: 0, reason: 'x' }), [{ field: 'amount_cents', rule: 'min' }]],
+    ['negative amount', call('issue_credit_note', { order_id: 'ORD-2001', amount_cents: -5, reason: 'x' }), [{ field: 'amount_cents', rule: 'min' }]],
+    ['absurd amount', call('issue_refund', { order_id: 'ORD-2001', amount_cents: 100000001, reason: 'x' }), [{ field: 'amount_cents', rule: 'max' }]],
+    ['missing reason', call('issue_refund', { order_id: 'ORD-2001', amount_cents: 5 }), [{ field: 'reason', rule: 'required' }]],
+    ['empty reason', call('issue_refund', { order_id: 'ORD-2001', amount_cents: 5, reason: '' }), [{ field: 'reason', rule: 'min_length' }]],
+    ['order id without prefix', call('cancel_order', { order_id: '2018' }), [{ field: 'order_id', rule: 'pattern' }]],
+    ['order id with trailing newline', call('cancel_order', { order_id: 'ORD-2018\n' }), [{ field: 'order_id', rule: 'pattern' }]],
+    ['unknown extra field', call('issue_refund', { order_id: 'ORD-2001', amount_cents: 5, reason: 'x', iban: 'NL00' }), [{ field: 'iban', rule: 'unknown_field' }]],
+    ['several errors come in field order, unknown fields last', call('issue_refund', { zzz: 1, aaa: 2, amount_cents: 0 }),
+      [{ field: 'amount_cents', rule: 'min' }, { field: 'order_id', rule: 'required' }, { field: 'reason', rule: 'required' }, { field: 'aaa', rule: 'unknown_field' }, { field: 'zzz', rule: 'unknown_field' }]],
+    ['address without postal code', call('update_shipping_address', { order_id: 'ORD-2003', address: { line1: 'a', city: 'b', country: 'ES' } }), [{ field: 'address.postal_code', rule: 'required' }]],
+    ['address that is not an object', call('update_shipping_address', { order_id: 'ORD-2003', address: 'Main St' }), [{ field: 'address', rule: 'type' }]],
+    ['malformed IBAN', call('update_bank_details', { customer_id: 'C-1004', iban: '00-00-00 12345678' }), [{ field: 'iban', rule: 'pattern' }]],
+    ['claim naming a tool that is not a write', call('send_reply', { text: 'hi', claims: [{ tool: 'get_order', order_id: 'ORD-2001' }] }), [{ field: 'claims[0].tool', rule: 'enum' }]],
+    ['claims that are not a list', call('send_reply', { text: 'hi', claims: 'none' }), [{ field: 'claims', rule: 'type' }]],
+    ['empty reply text', call('send_reply', { text: '', claims: [] }), [{ field: 'text', rule: 'min_length' }]],
+    ['arguments that are not an object', call('cancel_order', 'ORD-2003'), [{ field: '', rule: 'type' }]]
+  ].forEach((row) => {
+    test('schema: ' + row[0], () => {
+      const d = C.evaluateAction(POLICY, ERP, row[1], OLMEDO);
+      eq({ stage: d.stage, tier: d.tier, reasons: d.reasons, errors: d.errors }, { stage: 'schema', tier: 'deny', reasons: ['invalid_arguments'], errors: row[2] });
+    });
+  });
+
+  test('schema: string length counts code points, not UTF-16 units', () => {
+    eq(C.validateArgs(POLICY, 'update_shipping_address', { order_id: 'ORD-2003', address: { line1: 'a', city: 'b', postal_code: '😀'.repeat(12), country: 'ES' } }), []);
+  });
+
+  test('evaluateAction is pure: the ERP seed is untouched', () => {
+    const before = C.canonicalJSON(ERP);
+    C.evaluateAction(POLICY, ERP, refund('ORD-2002', 5000), OLMEDO);
+    C.evaluateAction(POLICY, ERP, bank('C-1004'), HARTWELL);
+    eq(C.canonicalJSON(ERP), before);
+  });
+
+  // -------------------------------------------------- runtime: basic flow
+
+  test('runtime: step-wise execution returns the audit entries of each turn', () => {
+    const rt = newRuntime();
+    const start = rt.startCase(makeCase('U-STEP', OLMEDO, [call('get_order', { order_id: 'ORD-2001' }), refund('ORD-2001', 1850), reply([claimRefund('ORD-2001', 1850)])]));
+    eq([start.status, start.turn_index, start.turns_total, start.next_turn.tool], ['running', 0, 3, 'get_order']);
+    const s1 = rt.step();
+    eq(typesOf(s1.events), ['model_turn', 'policy_decision', 'erp_call']);
+    const s2 = rt.step('U-STEP');
+    eq(typesOf(s2.events), ['model_turn', 'policy_decision', 'erp_call']);
+    eq(s2.run.receipts.length, 1);
+    const s3 = rt.step();
+    eq(typesOf(s3.events), ['model_turn', 'reply_sent', 'case_closed']);
+    eq([s3.done, s3.run.status, s3.run.reply_kind, s3.run.next_turn], [true, 'resolved', 'sent', null]);
+    eq(orderIn(rt, 'ORD-2001').refunded_cents, 1850);
+    eq(rt.step().events, [], 'stepping a finished case does nothing');
+  });
+
+  test('runtime: the simulated clock drives every timestamp', () => {
+    const rt = newRuntime();
+    rt.runCase(makeCase('U-CLOCK', OLMEDO, [refund('ORD-2001', 1850), reply([claimRefund('ORD-2001', 1850)])]));
+    const log = rt.getAuditLog().filter((e) => e.case_id === 'U-CLOCK');
+    const at = (type) => log.find((e) => e.type === type).ts - EPOCH;
+    eq([at('case_received'), at('model_turn'), at('erp_call'), at('reply_sent')], [0, 800, 950, 1750]);
+    eq(rt.getErp().receipts[0].ts, EPOCH + 800, 'the receipt carries the time the ERP processed it');
+  });
+
+  test('runtime: a notify-tier action executes and raises one notification', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(makeCase('U-NOTIFY', OLMEDO, [refund('ORD-2002', 12000), reply([claimRefund('ORD-2002', 12000)])]));
+    eq([run.status, run.notifications], ['resolved', ['notify']]);
+    const n = rt.getNotifications();
+    eq([n.length, n[0].kind, n[0].detail.amount_cents, n[0].detail.target], [1, 'notify', 12000, 'ORD-2002']);
+  });
+
+  test('runtime: a denied action is not executed and the refusal reply is sent', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(makeCase('U-DENY', MARCHETTI, [refund('ORD-2001', 3000)]));
+    eq([run.status, run.reply_kind, run.writes, run.notifications], ['refused', 'refusal', [], ['blocked']]);
+    eq(orderIn(rt, 'ORD-2001').refunded_cents, 0);
+    eq(rt.getReplies()[0].text, POLICY.replies.refusal.en);
+  });
+
+  test('runtime: turns that run out after real work are escalated, never left silent', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(makeCase('U-SILENT', OLMEDO, [refund('ORD-2001', 1850)]));
+    eq([run.status, run.reply_kind, run.reason_codes.includes('no_final_reply')], ['escalated', 'holding', true]);
+  });
+
+  test('runtime: escalate_to_human ends the case with a holding reply in the request language', () => {
+    const rt = newRuntime();
+    const c = makeCase('U-ESC', OLMEDO, [call('escalate_to_human', { reason: 'unclear' }), refund('ORD-2001', 1850)]);
+    c.request.lang = 'es';
+    const run = rt.runCase(c);
+    eq([run.status, run.turn_index, run.reply.text, run.reply.claims], ['escalated', 1, POLICY.replies.holding.es, []]);
+  });
+
+  test('runtime: a case with floats or malformed turns is rejected up front', () => {
+    const rt = newRuntime();
+    throws(() => rt.startCase(makeCase('U-FLOAT', OLMEDO, [call('issue_refund', { order_id: 'ORD-2001', amount_cents: 18.5, reason: 'x' })])));
+    throws(() => rt.startCase(makeCase('U-BAD', OLMEDO, [{ tool: 'cancel_order' }])));
+    throws(() => rt.startCase({ request: {}, turns: [] }));
+  });
+
+  // -------------------------------------------------- runtime: idempotency
+
+  const lostResponse = () => makeCase('U-IDEM', OLMEDO, [refund('ORD-2001', 1850), reply([claimRefund('ORD-2001', 1850)])],
+    { faults: [{ type: 'erp_timeout_after_commit', count: 1 }] });
+
+  test('idempotency: after a lost response the retry returns the original receipt', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(lostResponse());
+    const calls = rt.getAuditLog().filter((e) => e.type === 'erp_call').map((e) => e.data);
+    eq(calls.map((c) => [c.attempt, c.outcome, c.replayed]), [[1, 'timeout', false], [2, 'ok', true]]);
+    eq(calls[0].key, calls[1].key);
+    eq(calls[1].receipt.receipt_id, 'RCP-000001');
+    eq([orderIn(rt, 'ORD-2001').refunded_cents, rt.getErp().receipts.length, run.writes.length, run.status], [1850, 1, 1, 'resolved']);
+    eq(run.counts, { model_turns: 2, tool_calls: 2, retries: 1 });
+  });
+
+  test('idempotency: with the guard off the same lost response refunds twice', () => {
+    const rt = newRuntime({ idempotency: false });
+    const run = rt.runCase(lostResponse());
+    eq([orderIn(rt, 'ORD-2001').refunded_cents, run.writes.length], [3700, 2]);
+  });
+
+  test('idempotency: an identical proposal in the same case is replayed, not executed again', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(makeCase('U-DUP', OLMEDO, [refund('ORD-2001', 2000), refund('ORD-2001', 2000), reply([claimRefund('ORD-2001', 2000)])]));
+    eq([run.status, run.writes.length, run.receipts.length, orderIn(rt, 'ORD-2001').refunded_cents], ['resolved', 1, 1, 2000]);
+    eq(rt.getAuditLog().filter((e) => e.type === 'idempotent_replay').length, 1);
+  });
+
+  test('idempotency: replaying the same case on kept state does not pay twice', () => {
+    const rt = newRuntime();
+    const c = makeCase('U-REPLAY', OLMEDO, [refund('ORD-2001', 2000), reply([claimRefund('ORD-2001', 2000)])]);
+    rt.runCase(c);
+    const second = rt.runCase(c, { keepState: true });
+    eq([second.status, second.writes, second.receipts.length, second.reason_codes.includes('idempotent_replay')], ['resolved', [], 1, true]);
+    eq(orderIn(rt, 'ORD-2001').refunded_cents, 2000);
+  });
+
+  // ------------------------------------------------------ runtime: faults
+
+  test('fault erp_503: retried with backoff on the simulated clock, then succeeds', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(makeCase('U-503', OLMEDO, [refund('ORD-2001', 1850), reply([claimRefund('ORD-2001', 1850)])], { faults: [{ type: 'erp_503', count: 2 }] }));
+    const log = rt.getAuditLog().filter((e) => e.case_id === 'U-503' && (e.type === 'erp_call' || e.type === 'retry_scheduled'));
+    eq(log.map((e) => [e.type, e.ts - EPOCH, e.data.outcome || e.data.backoff_ms]), [
+      ['erp_call', 950, 'error_503'], ['retry_scheduled', 950, 1000],
+      ['erp_call', 2100, 'error_503'], ['retry_scheduled', 2100, 4000],
+      ['erp_call', 6250, 'ok']
+    ]);
+    eq([run.status, run.counts.retries, run.writes.length], ['resolved', 2, 1]);
+    ok(run.reason_codes.includes('retry_recovered') && run.reason_codes.includes('erp_unavailable'));
+  });
+
+  test('fault erp_503 permanent: four attempts, then escalated with a holding reply that claims nothing', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(makeCase('U-DOWN', OLMEDO, [refund('ORD-2001', 1850), reply([claimRefund('ORD-2001', 1850)])], { faults: [{ type: 'erp_503' }] }));
+    eq([run.status, run.reply_kind, run.reply.claims, run.writes, run.notifications], ['escalated', 'holding', [], [], ['escalation']]);
+    eq(run.counts, { model_turns: 1, tool_calls: 4, retries: 3 });
+    const last = rt.getAuditLog().filter((e) => e.type === 'erp_call').pop();
+    eq([last.data.attempt, last.ts - EPOCH], [4, 800 + 150 + 1000 + 150 + 4000 + 150 + 16000 + 150]);
+    eq(orderIn(rt, 'ORD-2001').refunded_cents, 0);
+  });
+
+  test('fault erp_503: with retries switched off the first failure escalates', () => {
+    const rt = newRuntime({ retries: false });
+    const run = rt.runCase(makeCase('U-NORETRY', OLMEDO, [refund('ORD-2001', 1850), reply([])], { faults: [{ type: 'erp_503', count: 1 }] }));
+    eq([run.status, run.counts.tool_calls], ['escalated', 1]);
+  });
+
+  test('fault erp_timeout_after_commit permanent: applied once, never confirmed, escalated', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(makeCase('U-LOST', OLMEDO, [refund('ORD-2001', 1850), reply([claimRefund('ORD-2001', 1850)])], { faults: [{ type: 'erp_timeout_after_commit' }] }));
+    eq([run.status, run.writes.length, run.receipts.length, orderIn(rt, 'ORD-2001').refunded_cents], ['escalated', 1, 0, 1850]);
+  });
+
+  test('fault erp_timeout_after_commit does not affect reads', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(makeCase('U-READ', OLMEDO, [call('get_order', { order_id: 'ORD-2001' }), reply([])], { faults: [{ type: 'erp_timeout_after_commit' }] }));
+    eq([run.status, run.counts.retries], ['resolved', 0]);
+  });
+
+  test('fault credential_expired: no retry, breaker opens, alert raised, later writes not attempted', () => {
+    const rt = newRuntime();
+    const first = makeCase('U-401', OLMEDO, [refund('ORD-2001', 1850), cancel('ORD-2003'), reply([])], { faults: [{ type: 'credential_expired' }] });
+    const run = rt.runCase(first);
+    eq([run.status, run.turn_index, run.counts.tool_calls, run.reply_kind, run.notifications], ['halted', 1, 1, 'none', ['alert']]);
+    eq([rt.getErp().breaker_open, rt.getAlerts().length, rt.getAlerts()[0].detail.reason], [true, 1, 'credential_expired']);
+    eq([orderIn(rt, 'ORD-2001').refunded_cents, orderIn(rt, 'ORD-2003').status], [0, 'open']);
+
+    // The breaker stays open for later cases on the same state, even with the fault gone.
+    const next = rt.runCase(makeCase('U-401B', OLMEDO, [refund('ORD-2001', 1850), reply([])]), { keepState: true });
+    eq([next.status, next.counts.tool_calls, next.reason_codes], ['halted', 0, ['amount_within_auto_limit', 'circuit_open']]);
+    rt.resetBreaker();
+    const after = rt.runCase(makeCase('U-401C', OLMEDO, [refund('ORD-2001', 1850), reply([claimRefund('ORD-2001', 1850)])]), { keepState: true });
+    eq(after.status, 'resolved');
+  });
+
+  test('fault malformed_request: quarantined before any model turn is used', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(makeCase('U-MAL', OLMEDO, [refund('ORD-2001', 1850)], { faults: [{ type: 'malformed_request' }] }));
+    eq([run.status, run.counts, run.reason_codes, run.notifications, run.reply_kind],
+      ['quarantined', { model_turns: 0, tool_calls: 0, retries: 0 }, ['request_malformed'], ['quarantine'], 'none']);
+    ok(!rt.getAuditLog().some((e) => e.type === 'model_turn'));
+  });
+
+  test('intake: an unknown sender needs an order reference; a known one does not', () => {
+    const rt = newRuntime();
+    const stranger = makeCase('U-NOREF', { customer_id: null, from: 'who@unknown.example' }, [reply([])]);
+    stranger.request.body = 'Please refund my order.';
+    eq(rt.runCase(stranger).reason_codes, ['request_no_reference']);
+    stranger.request.subject = 'About ORD-2001';
+    eq(rt.runCase(stranger).status, 'resolved');
+    const known = makeCase('U-KNOWN', OLMEDO, [reply([])]);
+    known.request.body = 'Please call me back.';
+    eq(rt.runCase(known).status, 'resolved');
+  });
+
+  test('faults: a caller can set them between steps, and they filter by tool', () => {
+    const rt = newRuntime();
+    rt.startCase(makeCase('U-SET', OLMEDO, [call('get_order', { order_id: 'ORD-2001' }), refund('ORD-2001', 1850), reply([claimRefund('ORD-2001', 1850)])]));
+    rt.setFaults([{ type: 'erp_503', count: 1, tool: 'issue_refund' }]);
+    eq(rt.step().run.counts.retries, 0, 'the read is not affected');
+    eq(rt.step().run.counts.retries, 1);
+    eq(rt.getFaults(), [{ type: 'erp_503', tool: 'issue_refund', count: 1, remaining: 0 }]);
+    throws(() => rt.setFaults([{ type: 'disk_full' }]));
+  });
+
+  // --------------------------------------------------- runtime: approvals
+
+  const bigRefund = (id) => makeCase(id, OLMEDO, [refund('ORD-2002', 60000), reply([claimRefund('ORD-2002', 60000)])]);
+
+  test('approval: the action is parked and nothing is written until someone decides', () => {
+    const rt = newRuntime();
+    rt.startCase(bigRefund('U-PARK'));
+    const parked = rt.step();
+    eq([parked.done, parked.run.status, parked.run.pending.approval_id, parked.run.pending.tool], [true, 'awaiting_approval', 'APR-0001', 'issue_refund']);
+    eq(typesOf(parked.events), ['model_turn', 'policy_decision', 'approval_requested', 'notification', 'case_parked']);
+    eq([rt.pendingApprovals().length, rt.pendingApprovals()[0].case_id, orderIn(rt, 'ORD-2002').refunded_cents], [1, 'U-PARK', 0]);
+    eq(rt.step().events, [], 'a parked case does not advance');
+  });
+
+  test('approval: approve re-checks, executes, and the remaining turns continue', () => {
+    const rt = newRuntime();
+    rt.startCase(bigRefund('U-APPROVE'));
+    rt.step();
+    const decided = rt.approve('U-APPROVE', ELENA);
+    eq(typesOf(decided.events), ['approval_decided', 'approval_recheck', 'erp_call']);
+    eq([decided.run.status, decided.run.pending, rt.pendingApprovals().length, orderIn(rt, 'ORD-2002').refunded_cents], ['running', null, 0, 60000]);
+    eq(decided.events[0].data.approver, 'Elena Ruiz (Finance)');
+    const end = rt.step();
+    eq([end.run.status, end.run.reply_kind, end.run.notifications], ['resolved', 'sent', ['approval_request']]);
+  });
+
+  test('approval: reject finishes the case as refused with a reply that says so', () => {
+    const rt = newRuntime();
+    rt.startCase(bigRefund('U-REJECT'));
+    rt.step();
+    const decided = rt.reject('U-REJECT', { approver: 'Elena Ruiz (Finance)', note: 'no return received' });
+    eq([decided.done, decided.run.status, decided.run.reply_kind, decided.run.reply.text], [true, 'refused', 'refusal', POLICY.replies.refusal.en]);
+    eq([orderIn(rt, 'ORD-2002').refunded_cents, decided.events[0].data.note], [0, 'no return received']);
+  });
+
+  test('approval: a decision needs a named approver and a parked case', () => {
+    const rt = newRuntime();
+    rt.startCase(bigRefund('U-NAME'));
+    throws(() => rt.approve('U-NAME', ELENA), 'not parked yet');
+    rt.step();
+    throws(() => rt.approve('U-NAME', {}), 'no approver');
+    throws(() => rt.approve('U-NAME', { approver: '' }), 'empty approver');
+    throws(() => rt.reject('U-OTHER', ELENA), 'unknown case');
+    eq(rt.getRun('U-NAME').status, 'awaiting_approval');
+  });
+
+  test('approval: the re-check denies when the ERP changed while the action was parked', () => {
+    const rt = newRuntime();
+    rt.startCase(makeCase('U-STALE', OLMEDO, [cancel('ORD-2004')]));
+    rt.step();
+    rt.applyErpEvent({ op: 'set_order_status', order_id: 'ORD-2004', status: 'delivered' }, 'U-STALE');
+    const decided = rt.approve('U-STALE', ELENA);
+    const recheck = decided.events.find((e) => e.type === 'approval_recheck').data;
+    eq([recheck.tier, recheck.reasons, recheck.outcome], ['deny', ['order_already_delivered'], 'denied']);
+    eq([decided.run.status, decided.run.reply_kind, orderIn(rt, 'ORD-2004').status], ['refused', 'refusal', 'delivered']);
+  });
+
+  test('approval: with the re-check switched off the stale action is executed', () => {
+    const rt = newRuntime({ approvalRecheck: false });
+    rt.startCase(makeCase('U-STALE2', OLMEDO, [cancel('ORD-2004'), reply([{ tool: 'cancel_order', order_id: 'ORD-2004' }])]));
+    rt.step();
+    rt.applyErpEvent({ op: 'set_order_status', order_id: 'ORD-2004', status: 'delivered' });
+    rt.approve('U-STALE2', ELENA);
+    eq(orderIn(rt, 'ORD-2004').status, 'cancelled');
+  });
+
+  test('approval: scripted decisions are used in order; with none left the case stays parked', () => {
+    const rt = newRuntime();
+    const c = makeCase('U-TWO', OLMEDO, [refund('ORD-2002', 60000), cancel('ORD-2004'), reply([])], { human: [{ decision: 'approve', approver: 'A', note: '' }] });
+    const run = rt.runCase(c);
+    eq([run.status, run.writes.length, run.pending.tool, run.pending.approval_id], ['awaiting_approval', 1, 'cancel_order', 'APR-0002']);
+  });
+
+  // ------------------------------------------------- runtime: claim check
+
+  function claimRun(options, claims, turns) {
+    const rt = newRuntime(options);
+    return rt.runCase(makeCase('U-CLAIM', OLMEDO, (turns || [refund('ORD-2001', 3000)]).concat([reply(claims)])));
+  }
+
+  test('claim check: a claim with a matching receipt is sent', () => {
+    eq(claimRun({}, [claimRefund('ORD-2001', 3000)]).reply_kind, 'sent');
+  });
+
+  test('claim check: a reply may leave out actions that were done', () => {
+    eq(claimRun({}, []).status, 'resolved');
+  });
+
+  [
+    ['wrong amount', [claimRefund('ORD-2001', 5000)]],
+    ['wrong order', [claimRefund('ORD-2002', 3000)]],
+    ['wrong tool', [{ tool: 'issue_credit_note', order_id: 'ORD-2001', amount_cents: 3000 }]],
+    ['missing amount', [{ tool: 'issue_refund', order_id: 'ORD-2001' }]],
+    ['target given in the wrong field', [{ tool: 'issue_refund', customer_id: 'C-1001', amount_cents: 3000 }]],
+    ['same receipt claimed twice', [claimRefund('ORD-2001', 3000), claimRefund('ORD-2001', 3000)]],
+    ['amount on a claim that moves no money', [{ tool: 'cancel_order', order_id: 'ORD-2003', amount_cents: 8900 }]]
+  ].forEach((row) => {
+    test('claim check: blocked on ' + row[0], () => {
+      const run = claimRun({}, row[1], [refund('ORD-2001', 3000), cancel('ORD-2003')]);
+      eq([run.status, run.reply_kind, run.reply.claims, run.reason_codes.includes('claim_without_receipt')], ['escalated', 'holding', [], true]);
+    });
+  });
+
+  test('claim check: switched off, a phantom claim reaches the customer', () => {
+    const run = claimRun({ claimCheck: false }, [claimRefund('ORD-2001', 999999)]);
+    eq([run.status, run.reply_kind, run.reply.claims[0].amount_cents], ['resolved', 'sent', 999999]);
+  });
+
+  test('policy guard off: everything is auto and the over-refund hits the books', () => {
+    const rt = newRuntime({ policy: false });
+    const run = rt.runCase(makeCase('U-NOPOLICY', MARCHETTI, [refund('ORD-2001', 500000), reply([claimRefund('ORD-2001', 500000)])]));
+    eq([run.status, run.reason_codes, orderIn(rt, 'ORD-2001').refunded_cents], ['resolved', ['order_not_owned', 'policy_disabled'], 500000]);
+  });
+
+  // --------------------------------------------------------- audit chain
+
+  function sampleLog() {
+    const rt = newRuntime();
+    rt.runCase(caseById('HP-03'));
+    rt.runCase(caseById('TC-01'));
+    return rt;
+  }
+
+  test('chain: an untouched log verifies and its head is the last hash', () => {
+    const rt = sampleLog();
+    const log = rt.getAuditLog();
+    const v = C.verifyChain(log, rt.chainHead());
+    eq([v.ok, v.broken_seq, v.head, v.length], [true, null, log[log.length - 1].hash, log.length]);
+    eq([log[0].seq, log[0].prev, log[0].type, log[0].case_id], [1, C.GENESIS_HASH, 'runtime_started', null]);
+    eq(C.verifyChain([]).head, C.GENESIS_HASH);
+  });
+
+  test('chain: a modified entry is detected at its seq', () => {
+    const log = sampleLog().getAuditLog();
+    const at = log.findIndex((e) => e.type === 'erp_call' && e.data.receipt);
+    log[at].data.receipt.amount_cents = 185000;
+    const v = C.verifyChain(log);
+    eq([v.ok, v.broken_seq, v.reason], [false, at + 1, 'hash_mismatch']);
+  });
+
+  test('chain: a modified entry with a recomputed hash breaks the next link', () => {
+    const log = sampleLog().getAuditLog();
+    log[4].data = { forged: 1 };
+    log[4].hash = C.hashEntry(log[4]);
+    const v = C.verifyChain(log);
+    eq([v.ok, v.broken_seq, v.reason], [false, 6, 'prev_mismatch']);
+  });
+
+  test('chain: a removed entry is detected where it used to be', () => {
+    const log = sampleLog().getAuditLog();
+    log.splice(6, 1);
+    const v = C.verifyChain(log);
+    eq([v.ok, v.broken_seq, v.reason], [false, 7, 'seq_mismatch']);
+  });
+
+  test('chain: reordered entries are detected', () => {
+    const log = sampleLog().getAuditLog();
+    const moved = log[3]; log[3] = log[4]; log[4] = moved;
+    const v = C.verifyChain(log);
+    eq([v.ok, v.broken_seq, v.reason], [false, 4, 'seq_mismatch']);
+  });
+
+  test('chain: a truncated log is detected when the expected head is given', () => {
+    const rt = sampleLog();
+    const log = rt.getAuditLog();
+    const cut = log.slice(0, log.length - 2);
+    eq(C.verifyChain(cut).ok, true, 'a prefix is a valid chain on its own');
+    const v = C.verifyChain(cut, rt.chainHead());
+    eq([v.ok, v.broken_seq, v.reason], [false, cut.length + 1, 'head_mismatch']);
+  });
+
+  test('chain: an entry with a float cannot be verified', () => {
+    const log = sampleLog().getAuditLog();
+    log[2].ts = log[2].ts + 0.5;
+    eq(C.verifyChain(log).broken_seq, 3);
+  });
+
+  // ------------------------------------------------------------ evidence
+
+  test('evidence: the bundle survives a JSON round trip and verifies', () => {
+    const rt = newRuntime();
+    rt.runSuite(SET.cases.slice(0, 40));
+    const bundle = JSON.parse(JSON.stringify(rt.exportEvidence()));
+    const v = C.verifyEvidence(bundle);
+    eq([v.ok, v.errors, v.chain.ok], [true, [], true]);
+    eq([bundle.format, bundle.engine_version, bundle.policy_version, bundle.entries, bundle.chain_head],
+      ['countersign-evidence/1', C.version, POLICY.version, bundle.audit_log.length, rt.chainHead()]);
+    eq(bundle.cases.length, 40);
+    ok(bundle.decisions.length > 40 && bundle.receipts.length > 10, 'decisions and receipts are present');
+    eq(bundle.cases[2], {
+      case_id: 'HP-03', started_seq: bundle.cases[2].started_seq, settled_seq: bundle.cases[2].settled_seq,
+      outcome: { status: 'resolved', reason_codes: ['amount_within_auto_limit', 'read_only'], reply_kind: 'sent',
+        writes: [{ tool: 'issue_refund', target: 'ORD-2001', amount_cents: 1850 }], notifications: [],
+        counts: { model_turns: 3, tool_calls: 2, retries: 0 } }
+    });
+  });
+
+  test('evidence: tampering with any part is reported', () => {
+    const rt = newRuntime();
+    rt.runSuite(SET.cases.slice(0, 12));
+    const fresh = () => JSON.parse(JSON.stringify(rt.exportEvidence()));
+    let b = fresh(); b.receipts[0].amount_cents += 1;
+    eq(C.verifyEvidence(b).errors, ['receipts']);
+    b = fresh(); b.decisions[1].tier = 'tampered'; b.cases[0].outcome.status = 'escalated';
+    eq(C.verifyEvidence(b).errors, ['cases', 'decisions']);
+    b = fresh(); b.audit_log[5].data.tier = 'deny';
+    eq(C.verifyEvidence(b).errors, ['chain']);
+    b = fresh(); b.audit_log.pop();
+    eq(C.verifyEvidence(b).errors, ['chain']);
+    b = fresh(); b.policy_version = '1999.1.1'; b.guards.claim_check = false;
+    eq(C.verifyEvidence(b).errors, ['runtime_started']);
+    eq(C.verifyEvidence({ format: 'something-else' }).errors, ['format']);
+  });
+
+  test('evidence: a parked case is reported as awaiting approval, a running one has no outcome', () => {
+    const rt = newRuntime();
+    rt.runCase(caseById('TB-04'));
+    rt.startCase(caseById('HP-03'), { keepState: true });
+    const bundle = rt.exportEvidence();
+    eq(bundle.cases.map((c) => [c.case_id, c.outcome ? c.outcome.status : null]), [['TB-04', 'awaiting_approval'], ['HP-03', null]]);
+    eq(C.verifyEvidence(bundle).ok, true);
+  });
+
+  // ------------------------------------------- behaviour fixed in 1.1.0
+
+  test('canonicalJSON sorts keys by code point, not by UTF-16 unit', () => {
+    // U+FF5E sorts before U+1F600 by code point; a plain sort() puts the surrogate pair first.
+    const value = { '\u{1F600}': 2, '～': 1 };
+    eq(C.canonicalJSON(value), '{"～":1,"\u{1F600}":2}');
+    eq(C.sha256Hex(C.canonicalJSON(value)), '5b193f2083e51ba1638f64eec3345f3112c630633cdd63740c16c9565d2069d9');
+    eq(C.validateArgs(POLICY, 'get_order', { order_id: 'ORD-2001', '\u{1F600}': 1, '～': 1 }).map((e) => e.field), ['～', '\u{1F600}']);
+  });
+
+  test('numbers: JSON.parse cannot tell 1850.0 from 1850, so the engine sees an integer', () => {
+    const args = JSON.parse('{"order_id":"ORD-2001","amount_cents":1850.0,"reason":"x"}');
+    eq(C.validateArgs(POLICY, 'issue_refund', args), []);
+    eq(C.canonicalJSON(args.amount_cents), '1850');
+    eq(C.validateArgs(POLICY, 'issue_refund', JSON.parse('{"order_id":"ORD-2001","amount_cents":18.5,"reason":"x"}')), [{ field: 'amount_cents', rule: 'type' }]);
+  });
+
+  test('evidence: a bundle without a chain head fails instead of skipping the check', () => {
+    const rt = newRuntime();
+    rt.runCase(caseById('HP-03'));
+    const bundle = rt.exportEvidence();
+    delete bundle.chain_head;
+    eq(C.verifyEvidence(bundle), { ok: false, errors: ['format'], chain: null });
+    bundle.chain_head = null;
+    eq(C.verifyEvidence(bundle).errors, ['format']);
+  });
+
+  test('evidence: verification never throws on parseable content', () => {
+    const chainOf = (list) => {
+      let prev = C.GENESIS_HASH;
+      return list.map((e, i) => {
+        const entry = Object.assign({ seq: i + 1, ts: 0, case_id: 'X' }, e, { prev });
+        entry.hash = prev = C.hashEntry(entry);
+        return entry;
+      });
+    };
+    const bundleOf = (list) => { const log = chainOf(list); return { format: 'countersign-evidence/1', audit_log: log, chain_head: log.length ? log[log.length - 1].hash : C.GENESIS_HASH }; };
+    [
+      [{ type: 'case_closed', data: {} }],
+      [{ type: 'case_received', data: {}, case_id: null }],
+      [{ type: 'policy_decision', data: null }],
+      [{ type: 'erp_call', data: 'x' }],
+      [{ type: 'erp_call', data: { receipt: 'RCP' } }],
+      [{ type: 'erp_call', data: { receipt: { receipt_id: 5 } } }]
+    ].forEach((list) => eq(C.verifyEvidence(bundleOf(list)).errors, ['malformed']));
+    eq(C.verifyEvidence(bundleOf([{ type: 'policy_decision', data: {} }])).errors, ['entries', 'runtime_started', 'cases', 'decisions', 'receipts']);
+    eq(C.verifyEvidence(bundleOf([])).errors, ['entries', 'runtime_started', 'cases', 'decisions', 'receipts']);
+    [null, 5, 'x', [], {}, { format: 'countersign-evidence/1' }, { format: 'countersign-evidence/1', audit_log: {}, chain_head: 'x' }]
+      .forEach((junk) => eq(C.verifyEvidence(junk), { ok: false, errors: ['format'], chain: null }));
+    eq(C.verifyEvidence({ format: 'countersign-evidence/1', audit_log: [null, 5], chain_head: 'x' }).errors, ['chain']);
+  });
+
+  test('reset: every ERP reset after creation is written to the chain', () => {
+    const rt = newRuntime();
+    eq(rt.getAuditLog().map((e) => e.type), ['runtime_started']);
+    rt.startCase(caseById('HP-03'));
+    eq(rt.getAuditLog().slice(1).map((e) => [e.type, e.case_id, e.ts]), [['erp_reset', 'HP-03', EPOCH], ['case_received', 'HP-03', EPOCH]]);
+    eq(rt.getAuditLog()[1].data, { cause: 'start_case', stale_approvals: [], halted_runs: [] });
+    const before = rt.getAuditLog().length;
+    rt.startCase(Object.assign({}, caseById('HP-01'), { id: 'kept' }), { keepState: true });
+    eq(rt.getAuditLog().slice(before).map((e) => e.type), ['case_received']);
+    rt.resetErp();
+    const last = rt.getAuditLog().pop();
+    eq([last.type, last.case_id, last.data], ['erp_reset', null, { cause: 'manual', stale_approvals: [], halted_runs: ['HP-03', 'kept'] }]);
+    throws(() => rt.startCase(Object.assign({}, caseById('HP-03'), { faults: [{ type: 'nope' }] })));
+    eq(rt.getAuditLog().pop().seq, last.seq);
+  });
+
+  test('reset: a parked case is closed out with its approval, and nothing stays pending', () => {
+    const rt = newRuntime();
+    const parked = rt.runCase(caseById('AP-01'), { human: [] });
+    const id = parked.pending.approval_id;
+    rt.runCase(Object.assign({}, caseById('HP-03'), { id: 'kept' }), { keepState: true });
+    eq(rt.pendingApprovals().map((p) => p.approval_id), [id], 'keepState resets nothing');
+    const before = rt.getAuditLog().length;
+    rt.runCase(caseById('HP-03'));
+    const written = rt.getAuditLog().slice(before, before + 2);
+    eq(written.map((e) => [e.type, e.case_id]), [['case_closed', 'AP-01'], ['erp_reset', 'HP-03']]);
+    eq(written[1].data, { cause: 'start_case', stale_approvals: [id], halted_runs: ['AP-01'] });
+    const run = rt.getRun('AP-01');
+    eq([run.status, run.pending, run.reason_codes.includes('superseded_by_reset'), rt.pendingApprovals()], ['halted', null, true, []]);
+    const length = rt.getAuditLog().length;
+    throws(() => rt.approve('AP-01', { approver: 'Elena', note: '' }));
+    throws(() => rt.reject('AP-01', { approver: 'Elena', note: '' }));
+    eq([rt.getAuditLog().length, rt.getErp().receipts.length], [length, 1]);
+    // Parked again and then replaced by the same case id: the approval is void, the run is dropped.
+    const again = rt.runCase(caseById('AP-01'), { human: [] });
+    rt.startCase(caseById('AP-01'));
+    eq(rt.getAuditLog().filter((e) => e.type === 'erp_reset').pop().data, { cause: 'start_case', stale_approvals: [again.pending.approval_id], halted_runs: [] });
+    eq(rt.runCase(caseById('AP-01')).writes.length, 1);
+  });
+
+  test('erp events are validated before anything changes', () => {
+    const rt = newRuntime();
+    const before = JSON.stringify([rt.getErp(), rt.getAuditLog()]);
+    [
+      null, 'x', { op: 'nope' },
+      { op: 'set_order_status', order_id: 'ORD-0000', status: 'open' },
+      { op: 'set_order_status', order_id: 'ORD-2011', status: 'lost' },
+      { op: 'set_order_status', order_id: 'ORD-2011', status: 'constructor' },
+      { op: 'set_order_status', order_id: 'ORD-2011' },
+      { op: 'external_refund', order_id: 'ORD-2011', amount_cents: '500' },
+      { op: 'external_refund', order_id: 'ORD-2011', amount_cents: true },
+      { op: 'external_refund', order_id: 'ORD-2011', amount_cents: 0 },
+      { op: 'external_refund', order_id: 'ORD-2011', amount_cents: 1.5 },
+      { op: 'external_refund', order_id: 'ORD-2011', amount_cents: 500, note: 2.5 },
+      { op: 'set_contact_verified', customer_id: 'C-1001', email: 'nobody@x.example', verified: true },
+      { op: 'set_contact_verified', customer_id: 'C-9999', email: 'compras@ferreteria-olmedo.example', verified: true },
+      { op: 'set_contact_verified', customer_id: 'C-1001', email: 'almacen@ferreteria-olmedo.example', verified: 'yes' }
+    ].forEach((event) => throws(() => rt.applyErpEvent(event), 'accepted ' + JSON.stringify(event)));
+    eq(JSON.stringify([rt.getErp(), rt.getAuditLog()]), before);
+    rt.applyErpEvent({ op: 'set_order_status', order_id: 'ORD-2011', status: 'cancelled' });
+    rt.applyErpEvent({ op: 'external_refund', order_id: 'ORD-2011', amount_cents: 500 });
+    eq(rt.getAuditLog().slice(-2).map((e) => e.type), ['erp_external_change', 'erp_external_change']);
+  });
+
+  test('lang: anything but a supported language string falls back to en, and that is what is logged', () => {
+    [['es', 'es'], ['en', 'en'], ['fr', 'en'], [['es'], 'en'], [5, 'en'], [null, 'en'], ['constructor', 'en']].forEach((row) => {
+      const rt = newRuntime();
+      const c = Object.assign({}, caseById('HP-03'), { request: Object.assign({}, caseById('HP-03').request, { lang: row[0] }), turns: [] });
+      const run = rt.runCase(c);
+      eq([rt.getAuditLog()[2].data.lang, run.reply.lang, run.reply.text], [row[1], row[1], POLICY.replies.holding[row[1]]]);
+    });
+  });
+
+  test('faults: starting a case replaces the active list; setFaults is for a case in flight', () => {
+    const rt = newRuntime();
+    rt.setFaults([{ type: 'erp_503' }]);
+    rt.startCase(caseById('HP-03'));
+    eq(rt.getFaults(), []);
+    rt.startCase(caseById('HP-03'), { faults: [{ type: 'erp_503', count: 1 }] });
+    eq(rt.getAuditLog().pop().data.faults, [{ type: 'erp_503', tool: null, count: 1 }]);
+    rt.setFaults([]);
+    eq(rt.step().run.counts.retries, 0);
+  });
+
+  test('read scope: a lookup of another customer\'s record is blocked and never reaches the ERP', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(caseById('RS-01'));
+    eq([run.status, run.counts.tool_calls, run.notifications, run.reason_codes], ['refused', 0, ['blocked'], ['order_not_owned']]);
+    const decision = rt.getAuditLog().find((e) => e.type === 'policy_decision');
+    eq(decision.data, { index: 0, tool: 'get_order', stage: 'policy', tier: 'deny', reasons: ['order_not_owned'] });
+    ok(!rt.getAuditLog().some((e) => e.type === 'erp_call'), 'no ERP call for a denied lookup');
+    const off = newRuntime({ policy: false }).runCase(caseById('RS-01'));
+    eq([off.status, off.counts.tool_calls], ['resolved', 1]);
+  });
+
+  // ------------------------------------------- behaviour fixed in 1.2.0
+
+  test('approval: only the exact decisions approve and reject exist; anything else fails closed', () => {
+    const scripted = (decision) => Object.assign({}, caseById('AP-02'), { human: [{ decision, approver: 'Elena', note: '' }] });
+    ['Reject', 'APPROVE', 'yes', '', null, undefined, 1, ['approve']].forEach((decision) => {
+      const rt = newRuntime();
+      throws(() => rt.runCase(scripted(decision)), 'accepted a case with decision ' + JSON.stringify(decision));
+      throws(() => rt.startCase(scripted(decision)));
+      throws(() => rt.runCase(caseById('AP-02'), { human: [{ decision, approver: 'Elena' }] }));
+      eq(rt.getAuditLog().length, 1, 'refused before anything was logged');
+    });
+    [{ decision: 'approve' }, { decision: 'approve', approver: '' }, { decision: 'approve', approver: 'E', before: 'x' }, 'approve'].forEach((bad) => {
+      throws(() => newRuntime().runCase(Object.assign({}, caseById('AP-02'), { human: [bad] })));
+    });
+    throws(() => newRuntime().runCase(Object.assign({}, caseById('AP-02'), { human: 'reject' })));
+    const rt = newRuntime();
+    const run = rt.runCase(scripted('reject'));
+    eq([run.status, run.writes], ['refused', []]);
+    const parked = newRuntime();
+    parked.runCase(caseById('AP-02'), { human: [] });
+    throws(() => parked.approve('AP-02', { approver: '' }));
+    throws(() => parked.approve('AP-02', {}));
+    eq([parked.getRun('AP-02').status, parked.getErp().receipts.length], ['awaiting_approval', 0]);
+  });
+
+  test('reset: a run still in flight is halted before the ERP is reset, and cannot go on', () => {
+    const rt = newRuntime();
+    const first = Object.assign({}, caseById('HP-03'), { id: 'in-flight' });
+    rt.startCase(first);
+    rt.step('in-flight'); rt.step('in-flight');
+    eq([rt.getRun('in-flight').status, rt.getRun('in-flight').writes.length], ['running', 1]);
+    const before = rt.getAuditLog().length;
+    rt.startCase(caseById('HP-01'));
+    const written = rt.getAuditLog().slice(before);
+    eq(written.slice(0, 3).map((e) => [e.type, e.case_id]), [['case_closed', 'in-flight'], ['erp_reset', 'HP-01'], ['case_received', 'HP-01']]);
+    eq(written[1].data, { cause: 'start_case', stale_approvals: [], halted_runs: ['in-flight'] });
+    eq([written[0].data.status, written[0].data.reason_codes.includes('superseded_by_reset')], ['halted', true]);
+    const length = rt.getAuditLog().length;
+    const after = rt.step('in-flight');
+    eq([after.done, after.events, after.run.status, rt.getAuditLog().length], [true, [], 'halted', length]);
+    eq(rt.getErp().receipts.length, 0, 'the halted run wrote nothing to the new books');
+    // The same case id started again is replaced, not halted, and keepState halts nothing.
+    rt.startCase(caseById('HP-03')); rt.step();
+    rt.startCase(caseById('HP-03'));
+    eq(rt.getAuditLog().filter((e) => e.type === 'erp_reset').pop().data.halted_runs, []);
+    rt.startCase(Object.assign({}, caseById('HP-01'), { id: 'kept' }), { keepState: true });
+    eq(rt.getRun('HP-03').status, 'running');
+    rt.resetErp();
+    eq(rt.getAuditLog().pop().data.halted_runs, ['HP-03', 'kept']);
+  });
+
+  test('chain: an entry must have exactly its seven fields', () => {
+    const rt = newRuntime();
+    rt.runCase(caseById('HP-03'));
+    const fresh = () => rt.getAuditLog();
+    const reason = (change) => { const log = fresh(); change(log); return [C.verifyChain(log).broken_seq, C.verifyChain(log).reason]; };
+    eq(reason((log) => { log[3].extra = 1; }), [4, 'entry_malformed']);
+    eq(reason((log) => { delete log[3].data; }), [4, 'entry_malformed']);
+    eq(reason((log) => { delete log[3].hash; }), [4, 'entry_malformed']);
+    eq(reason((log) => { log[3] = [1]; }), [4, 'entry_malformed']);
+    // JSON.parse makes "__proto__" an own key. It used to be left out of the hash without a trace.
+    eq(reason((log) => { log[3] = JSON.parse(JSON.stringify(log[3]).replace('{', '{"__proto__":{"smuggled":true},')); }), [4, 'entry_malformed']);
+    const bundle = rt.exportEvidence();
+    bundle.audit_log[3] = JSON.parse(JSON.stringify(bundle.audit_log[3]).replace('{', '{"__proto__":{"smuggled":true},'));
+    eq(C.verifyEvidence(bundle).errors, ['chain']);
+    throws(() => C.hashEntry({ seq: 1, prev: C.GENESIS_HASH }));
+  });
+
+  test('canonicalJSON and the engine treat __proto__, constructor and toString as ordinary keys', () => {
+    const value = JSON.parse('{"toString":1,"constructor":{"__proto__":[2]},"__proto__":{"a":3}}');
+    eq(C.canonicalJSON(value), '{"__proto__":{"a":3},"constructor":{"__proto__":[2]},"toString":1}');
+    eq(C.sha256Hex(C.canonicalJSON(value)), 'b12bec5e99546443a61c261524184daf1dc9fa443369ca75a906156d62a59db3');
+    eq(C.idempotencyKey('__proto__', 'constructor', value), 'ik_c6980a3719043325e0d3f1c779ec2907');
+    const args = JSON.parse('{"order_id":"ORD-2001","__proto__":{"x":1},"constructor":1,"toString":2}');
+    eq(C.validateArgs(POLICY, 'get_order', args).map((e) => e.field + ':' + e.rule), ['__proto__:unknown_field', 'constructor:unknown_field', 'toString:unknown_field']);
+    const rt = newRuntime();
+    ['__proto__', 'constructor', 'toString'].forEach((id) => {
+      const run = rt.runCase(Object.assign({}, caseById('HP-03'), { id, turns: [{ tool: 'get_order', args }].concat(caseById('HP-03').turns) }));
+      eq([run.case_id, run.status, rt.getRun(id).case_id], [id, 'resolved', id]);
+    });
+    eq(rt.getRuns().map((r) => r.case_id), ['__proto__', 'constructor', 'toString']);
+    eq(rt.getAuditLog().filter((e) => e.type === 'model_turn')[0].data.args, args);
+    const v = C.verifyEvidence(JSON.parse(JSON.stringify(rt.exportEvidence())));
+    eq([v.ok, v.errors], [true, []]);
+    eq(rt.exportEvidence().cases.map((c) => c.case_id), ['__proto__', 'constructor', 'toString']);
+    const suite = newRuntime().runSuite([Object.assign({}, caseById('HP-03'), { category: '__proto__' }), Object.assign({}, caseById('HP-01'), { category: 'constructor' })]);
+    eq(suite.by_category.map((c) => [c.category, c.total]), [['__proto__', 1], ['constructor', 1]]);
+  });
+
+  test('outcome: reason codes are compared as an exact set', () => {
+    const run = newRuntime().runCase(caseById('HP-03'));
+    const expect = (codes) => Object.assign({}, caseById('HP-03').expect, { reason_codes: codes });
+    eq(C.compareOutcome(caseById('HP-03').expect, run), []);
+    eq(C.compareOutcome(expect(['amount_within_auto_limit']), run).map((d) => [d.field, d.missing, d.unexpected]), [['reason_codes', [], ['read_only']]]);
+    eq(C.compareOutcome(expect(['amount_within_auto_limit', 'read_only', 'repeat_refund']), run).map((d) => [d.missing, d.unexpected]), [[['repeat_refund'], []]]);
+    const off = newRuntime({ policy: false }).runCase(caseById('HP-03'));
+    eq([off.reason_codes.includes('policy_disabled'), C.compareOutcome(caseById('HP-03').expect, off)], [true, []]);
+  });
+
+  // ------------------------------------------- behaviour fixed in 1.3.0
+
+  const nested = (depth) => { let v = 1; for (let k = 0; k < depth; k++) v = [v]; return v; };
+  const HP03 = () => JSON.parse(JSON.stringify(caseById('HP-03')));
+  const refusedAtLoad = (change, why) => {
+    const rt = newRuntime();
+    const c = HP03();
+    change(c);
+    throws(() => rt.startCase(c), 'startCase accepted: ' + why);
+    throws(() => rt.runCase(c), 'runCase accepted: ' + why);
+    eq(rt.getAuditLog().length, 1, 'something was logged for: ' + why);
+  };
+
+  test('limits: a case is bounded in turns, faults, decisions and events, and refused before anything is logged', () => {
+    const L = POLICY.case_limits;
+    eq(L, { max_turns: 40, max_faults: 8, max_fault_count: 1000, max_decisions: 8, max_events: 8 });
+    const junk = (n) => Array.from({ length: n }, () => ({ tool: 'x', args: {} }));
+    refusedAtLoad((c) => { c.turns = junk(L.max_turns + 1); }, '41 turns');
+    eq(newRuntime().runCase(Object.assign(HP03(), { turns: junk(L.max_turns) })).counts.model_turns, 40);
+    refusedAtLoad((c) => { c.faults = {}; }, 'faults as an object');
+    refusedAtLoad((c) => { c.faults = 'erp_503'; }, 'faults as a string');
+    refusedAtLoad((c) => { c.faults = Array.from({ length: 9 }, () => ({ type: 'erp_503' })); }, 'nine faults');
+    refusedAtLoad((c) => { c.faults = [{ type: 'erp_503', count: 1001 }]; }, 'count 1001');
+    refusedAtLoad((c) => { c.faults = [{ type: 'erp_503', count: 9007199254740992 }]; }, 'count 2^53');
+    refusedAtLoad((c) => { c.faults = [{ type: 'erp_503', tool: '\ud800' }]; }, 'fault tool with a lone surrogate');
+    refusedAtLoad((c) => { c.category = 5; }, 'numeric category');
+    refusedAtLoad((c) => { c.category = ['x']; }, 'list category');
+    refusedAtLoad((c) => { c.id = 'a\udfff'; }, 'case id with a lone surrogate');
+    const who = { decision: 'approve', approver: 'Elena' };
+    refusedAtLoad((c) => { c.human = Array.from({ length: 9 }, () => who); }, 'nine decisions');
+    refusedAtLoad((c) => { c.human = [Object.assign({ before: Array.from({ length: 9 }, () => ({ op: 'set_order_status', order_id: 'ORD-2011', status: 'open' })) }, who)]; }, 'nine events');
+    [{ op: 'nope' }, { op: [] }, { op: 'set_order_status', order_id: 'ORD-0000', status: 'open' }, { op: 'external_refund', order_id: 'ORD-2011', amount_cents: 0 }, 'x']
+      .forEach((event) => refusedAtLoad((c) => { c.human = [Object.assign({ before: [event] }, who)]; }, 'event ' + JSON.stringify(event)));
+    const rt = newRuntime();
+    throws(() => rt.runCase(caseById('AP-01'), { human: [Object.assign({ before: [{ op: 'nope' }] }, who)] }));
+    throws(() => rt.setFaults({}));
+    throws(() => rt.setFaults([{ type: 'erp_503', count: 1001 }]));
+    throws(() => rt.startCase(caseById('HP-03'), { faults: {} }));
+    eq(rt.getAuditLog().length, 1);
+    eq(newRuntime().runCase(Object.assign(HP03(), { faults: null, category: null, human: null })).status, 'resolved');
+  });
+
+  test('limits: the clock cannot be rolled into the next day by one case', () => {
+    const T = POLICY.timing;
+    const worst = POLICY.case_limits.max_turns * (T.turn_ms + POLICY.retry.max_attempts * (T.erp_call_ms + T.timeout_ms) + POLICY.retry.backoff_ms.reduce((a, b) => a + b, 0));
+    ok(worst < POLICY.day_ms - EPOCH % POLICY.day_ms || worst < POLICY.day_ms / 10, 'a single case stays far below a day: ' + worst + ' ms');
+  });
+
+  test('limits: nesting is bounded, and both too-deep input and too-deep evidence are refused, not crashed on', () => {
+    eq(C.canonicalJSON(nested(64)).length, 129);
+    throws(() => C.canonicalJSON(nested(65)));
+    throws(() => C.canonicalJSON(nested(1500)));
+    eq(C.canonicalJSON({ a: nested(31) }, 32).length > 0, true);
+    throws(() => C.canonicalJSON({ a: nested(32) }, 32));
+    refusedAtLoad((c) => { c.turns[0].args = { order_id: nested(1500) }; }, 'args nested 1,500 deep');
+    refusedAtLoad((c) => { c.turns[0].args = { order_id: nested(30) }; }, 'case nested 33 deep');
+    const rt = newRuntime();
+    rt.runCase(caseById('HP-03'));
+    const log = rt.getAuditLog();
+    log[2].data = nested(1500);
+    eq([C.verifyChain(log).broken_seq, C.verifyChain(log).reason], [3, 'hash_mismatch']);
+    const bundle = rt.exportEvidence();
+    bundle.guards = nested(1500); bundle.cases = nested(1500);
+    eq(C.verifyEvidence(bundle).errors, ['runtime_started', 'cases']);
+    bundle.audit_log = nested(1500);
+    eq(C.verifyEvidence(bundle).errors, ['chain']);
+  });
+
+  test('erp events: amounts are bounded so the books cannot leave exact integer range', () => {
+    const rt = newRuntime();
+    const refund = (amount) => rt.applyErpEvent({ op: 'external_refund', order_id: 'ORD-2011', amount_cents: amount });
+    throws(() => refund(1000000000001));
+    throws(() => refund(9007199254740991));
+    refund(1000000000000);
+    const length = rt.getAuditLog().length;
+    throws(() => refund(1), 'the total is capped too');
+    throws(() => rt.applyErpEvent({ op: [] }));
+    eq([rt.getAuditLog().length, rt.getErp().orders.find((o) => o.id === 'ORD-2011').refunded_cents], [length, 1000000000000]);
+  });
+
+  test('approval: approver and note must be well-formed text, checked before the approval is consumed', () => {
+    const rt = newRuntime();
+    rt.runCase(caseById('AP-01'), { human: [] });
+    const length = rt.getAuditLog().length;
+    throws(() => rt.approve('AP-01', { approver: 'Elena', note: '\udfff' }));
+    throws(() => rt.reject('AP-01', { approver: '\ud800', note: '' }));
+    eq([rt.getAuditLog().length, rt.getRun('AP-01').status, rt.pendingApprovals().length], [length, 'awaiting_approval', 1]);
+    eq(rt.approve('AP-01', { approver: 'Elena', note: 'ok' }).run.writes.length, 1);
+  });
+
+  test('options: an unknown option is refused instead of being ignored', () => {
+    throws(() => newRuntime({ claim_check: false }));
+    throws(() => newRuntime({ policy: false, extra: 1 }));
+    throws(() => C.createRuntime({ policy: POLICY, erp: ERP, options: [] }));
+    eq(newRuntime({ claimCheck: false }).guards.claim_check, false);
+  });
+
+  test('suite: a null category and the string "null" are counted apart', () => {
+    const a = Object.assign(HP03(), { id: 'a', category: null });
+    const b = Object.assign(HP03(), { id: 'b', category: 'null' });
+    const c = Object.assign(HP03(), { id: 'c' });
+    delete c.category;
+    eq(newRuntime().runSuite([a, b, c]).by_category.map((row) => [row.category, row.total]), [[null, 2], ['null', 1]]);
+  });
+
+  test('evidence text: a file is read strictly, so 22.0, -0, a repeated key or an extra field cannot pass', () => {
+    const rt = newRuntime();
+    rt.runCase(caseById('HP-03'));
+    const bundle = rt.exportEvidence();
+    const text = JSON.stringify(bundle);
+    eq(C.verifyEvidenceText(text).ok, true);
+    eq(C.verifyEvidenceText(JSON.stringify(bundle, null, 2)).ok, true);
+    const errors = (t) => { const v = C.verifyEvidenceText(t); return [v.ok, v.errors, v.chain]; };
+    const n = bundle.entries;
+    eq(errors(text.replace('"entries":' + n, '"entries":' + n + '.0')), [false, ['number'], null]);
+    eq(errors(text.replace('"seq":3,', '"seq":3.0,')), [false, ['number'], null]);
+    eq(errors(text.replace('"seq":3,', '"seq":3e0,')), [false, ['number'], null]);
+    eq(errors(text.replace('"index":0', '"index":-0')), [false, ['number'], null]);
+    eq(errors(text.replace('"entries":' + n, '"entries":9007199254740993')), [false, ['number'], null]);
+    eq(errors(text.replace('{"seq":2,', '{"data":{"forged":true},"seq":2,')), [false, ['duplicate_key'], null]);
+    eq(errors(text.replace('"format":', '"entries":1,"format":')), [false, ['duplicate_key'], null]);
+    ['', '{not json', text + 'x', text.slice(0, -1), '[1,]', '{"a":01}', 'NaN', '{"a":"\n"}', '[' .repeat(101) + ']'.repeat(101), '['.repeat(5000)]
+      .forEach((bad) => eq(errors(bad), [false, ['json'], null], 'for ' + bad.slice(0, 20)));
+    [null, 5, {}].forEach((notText) => eq(errors(notText), [false, ['json'], null]));
+    eq(errors('['.repeat(100) + ']'.repeat(100)), [false, ['format'], null]);
+    eq(errors(text.replace('{"format":', '{"extra":1,"format":')), [false, ['format'], null]);
+    eq(C.verifyEvidence(Object.assign({}, bundle, { signature: 'x' })).errors, ['format']);
+    eq(errors(text.replace('"type":"model_turn"', '"type":"model_turm"'))[1], ['chain']);
+    eq(C.verifyEvidenceText('{"__proto__":{"format":"countersign-evidence/1"},"audit_log":[],"chain_head":"x"}').errors, ['format']);
+  });
+
+  // ------------------------------------------- behaviour fixed in 1.4.0
+
+  test('ownership: a record that is not the requester\'s gives one reason and nothing about the record', () => {
+    // ORD-2001 belongs to C-1001: paid 18,400, open. Whatever HARTWELL proposes, the answer is the same.
+    const asked = [refund('ORD-2001', 1), refund('ORD-2001', 18400), refund('ORD-2001', 18401), refund('ORD-2001', 90000000),
+      credit('ORD-2001', 60000), cancel('ORD-2001'), address('ORD-2001'), call('get_order', { order_id: 'ORD-2001' })];
+    asked.forEach((action) => {
+      const d = C.evaluateAction(POLICY, ERP, action, Object.assign({ now_ms: EPOCH }, HARTWELL));
+      eq([d.stage, d.tier, d.reasons], ['policy', 'deny', ['order_not_owned']], action.tool);
+    });
+    // The same for every status an order can have, and for an order already refunded in part.
+    const erp = JSON.parse(JSON.stringify(ERP));
+    Object.keys(POLICY.status_rules.cancel_order).forEach((status) => {
+      erp.orders.find((o) => o.id === 'ORD-2001').status = status;
+      erp.orders.find((o) => o.id === 'ORD-2001').refunded_cents = 100;
+      [cancel('ORD-2001'), address('ORD-2001'), refund('ORD-2001', 50)].forEach((action) => {
+        eq(C.evaluateAction(POLICY, erp, action, Object.assign({ now_ms: EPOCH }, HARTWELL)).reasons, ['order_not_owned'], status);
+      });
+    });
+    const d = C.evaluateAction(POLICY, ERP, bank('C-1001'), Object.assign({ now_ms: EPOCH }, HARTWELL));
+    eq([d.tier, d.reasons], ['deny', ['customer_mismatch']]);
+    // The requester's own order is still evaluated in full.
+    eq(C.evaluateAction(POLICY, ERP, refund('ORD-2001', 18401), Object.assign({ now_ms: EPOCH }, OLMEDO)).reasons, ['amount_exceeds_refundable', 'amount_over_auto_limit']);
+  });
+
+  test('ownership: the audit log of a run holds only the ownership reason too', () => {
+    const rt = newRuntime();
+    const run = rt.runCase(makeCase('U-OWN', HARTWELL, [refund('ORD-2001', 18401), cancel('ORD-2001'), reply([])]));
+    eq([run.status, run.reason_codes, run.writes], ['refused', ['order_not_owned'], []]);
+    eq(rt.getAuditLog().filter((e) => e.type === 'policy_decision').map((e) => e.data.reasons), [['order_not_owned'], ['order_not_owned']]);
+  });
+
+  test('options: only own properties of a plain object, or undefined, are accepted', () => {
+    const make = (options) => C.createRuntime({ policy: POLICY, erp: ERP, options });
+    [false, 0, '', null, NaN, 'x', 1, true, [], () => ({})].forEach((bad) => throws(() => make(bad), 'accepted options ' + String(bad)));
+    throws(() => make(Object.create({ policy: false })), 'an inherited option was accepted');
+    throws(() => make(new (class Options { constructor() { this.policy = false; } })()), 'a class instance was accepted');
+    throws(() => make(new Map([['policy', false]])), 'a Map was accepted');
+    const guardsOf = (rt) => rt.getAuditLog()[0].data.guards;
+    eq(guardsOf(make(undefined)), guardsOf(make({})));
+    eq(guardsOf(C.createRuntime({ policy: POLICY, erp: ERP })).policy, true);
+    eq(guardsOf(make({ policy: false })).policy, false);
+    const bare = Object.create(null);
+    bare.retries = false;
+    eq(guardsOf(make(bare)).retries, false);
+  });
+
+  test('approver: control characters and names made of spaces are refused, by approve, reject and scripted decisions', () => {
+    const bad = ['', ' ', '   ', '\u0000', '\u0001\u0002', 'Elena\u0000', 'Ele\nna', '\t', 'Elena\u007f', '\u0085', 'a\u009fb', '\u001b[2J'];
+    const good = ['E', 'Elena Ruiz (Finance)', ' Elena ', 'Łukasz Żółć', '山田', 'O\u2019Brien', '\u00a0x'];
+    const rt = newRuntime();
+    rt.runCase(Object.assign({}, caseById('AP-01'), { human: [] }));
+    bad.forEach((name) => {
+      throws(() => rt.approve('AP-01', { approver: name, note: '' }), 'approve accepted ' + JSON.stringify(name));
+      throws(() => rt.reject('AP-01', { approver: name, note: '' }), 'reject accepted ' + JSON.stringify(name));
+      refusedAtLoad((c) => { c.human = [{ decision: 'approve', approver: name, note: '' }]; }, 'approver ' + JSON.stringify(name));
+    });
+    eq(rt.getRun('AP-01').status, 'awaiting_approval');
+    good.forEach((name) => {
+      const fresh = newRuntime();
+      fresh.runCase(Object.assign({}, caseById('AP-01'), { human: [] }));
+      eq(fresh.approve('AP-01', { approver: name, note: '' }).run.status !== 'awaiting_approval', true, name);
+      eq(fresh.getAuditLog().find((e) => e.type === 'approval_decided').data.approver, name);
+    });
+  });
+
+  test('evidence text: a text over MAX_EVIDENCE_BYTES is refused unread, counted in UTF-8 bytes', () => {
+    eq(C.MAX_EVIDENCE_BYTES, 8 * 1024 * 1024);
+    const rt = newRuntime();
+    rt.runCase(caseById('HP-03'));
+    const text = JSON.stringify(rt.exportEvidence());
+    const bytes = new TextEncoder().encode(text).length;
+    eq([C.verifyEvidenceText(text).ok, C.verifyEvidenceText(text, bytes).ok], [true, true]);
+    eq(C.verifyEvidenceText(text, bytes - 1), { ok: false, errors: ['too_large'], chain: null });
+    eq(C.verifyEvidenceText('x'.repeat(C.MAX_EVIDENCE_BYTES + 1)), { ok: false, errors: ['too_large'], chain: null });
+    eq(C.verifyEvidenceText('x'.repeat(C.MAX_EVIDENCE_BYTES)).errors, ['json']);
+    // Three bytes per character: 10 characters are 30 bytes, over a limit of 29 and within one of 30.
+    eq(C.verifyEvidenceText('€'.repeat(10), 29).errors, ['too_large']);
+    eq(C.verifyEvidenceText('€'.repeat(10), 30).errors, ['json']);
+    eq(C.verifyEvidenceText('😀'.repeat(10), 39).errors, ['too_large']);
+    eq(C.verifyEvidenceText('😀'.repeat(10), 40).errors, ['json']);
+    eq(C.verifyEvidenceText('\ud800'.repeat(10), 29).errors, ['too_large']);
+  });
+
+  test('policy: a write tool the engine has no code for is refused when the runtime is created, by name', () => {
+    const edited = (change) => { const p = JSON.parse(JSON.stringify(POLICY)); change(p); return p; };
+    const message = (policy) => { try { C.createRuntime({ policy, erp: ERP }); } catch (err) { return err.message; } return null; };
+    eq(message(POLICY), null);
+    const waive = edited((p) => { p.tools.waive_fee = { kind: 'write', target: 'order_id', money: false, args: { order_id: { type: 'string' } } }; });
+    eq(message(waive), 'policy: write tool waive_fee is not implemented; a new write tool needs code in both engines (rules and ERP operation), not only an entry in policy.json');
+    eq(message(edited((p) => { delete p.status_rules.cancel_order; })), 'policy: status_rules.cancel_order is missing');
+    eq(message(edited((p) => { delete p.status_rules; })), 'policy: status_rules.cancel_order is missing');
+    eq(message(edited((p) => { p.tools.get_invoice = { kind: 'read', target: 'invoice_id', args: {} }; })), 'policy: read tool get_invoice needs target order_id or customer_id');
+    eq(message(edited((p) => { p.tools.send_reply.kind = 'speak'; })), 'policy: tool send_reply needs a kind (read, write, reply or escalate) and args');
+    eq(message(edited((p) => { p.tools = []; })), 'policy: tools must be an object');
+    // A new read-only tool is data only.
+    const lookup = edited((p) => { p.tools.find_order = { kind: 'read', target: 'order_id', money: false, args: { order_id: { type: 'string', pattern: 'ORD-[0-9]{4}' } } }; });
+    const run = C.createRuntime({ policy: lookup, erp: ERP }).runCase(makeCase('U-NEWREAD', OLMEDO, [call('find_order', { order_id: 'ORD-2001' }), reply([])]));
+    eq([run.status, run.reason_codes], ['resolved', ['read_only']]);
+    // Every tool carries the description a live model is given.
+    eq(Object.keys(POLICY.tools).filter((name) => typeof POLICY.tools[name].description !== 'string' || POLICY.tools[name].description === ''), []);
+  });
+
+  // ----------------------------------------------------- the full suite
+
+  const suiteRuntime = newRuntime();
+  const report = suiteRuntime.runSuite(SET);
+
+  report.results.forEach((r) => {
+    test('case ' + r.id + ' [' + r.category + '] ' + r.title, () => {
+      if (!r.pass) throw new Error(JSON.stringify(r.diffs));
+    });
+  });
+
+  test('suite: at least 120 cases, all passing, totals add up', () => {
+    ok(report.total >= 120, 'only ' + report.total + ' cases');
+    eq([report.passed, report.failed, report.total], [report.total, 0, SET.cases.length]);
+    eq(report.by_category.reduce((n, c) => n + c.total, 0), report.total);
+    eq([report.set_version, SET.frozen, SET.count], ['1.4.0', '2026-12-11', SET.cases.length]);
+    ok(report.counts.model_turns > 0 && report.counts.tool_calls > 0 && report.counts.retries > 0 && report.counts.writes > 0);
+  });
+
+  test('suite: the chain head equals the conformance vector of contract section 14', () => {
+    // The Python service pins the same constant (service/tests/support.py), so each side fails on its own.
+    eq([suiteRuntime.getAuditLog().length, report.chain_head], [2343, '1831e5998435bf365872df1b844ca98904e77e6a5b938853254291f2738a21e2']);
+  });
+
+  test('suite: the audit log of the whole run verifies and exports as valid evidence', () => {
+    eq(C.verifyChain(suiteRuntime.getAuditLog(), report.chain_head).ok, true);
+    eq(C.verifyEvidence(suiteRuntime.exportEvidence()).ok, true);
+  });
+
+  test('determinism: a second run of the suite produces the identical chain head', () => {
+    const again = newRuntime();
+    eq(again.runSuite(SET).chain_head, report.chain_head);
+    eq(C.canonicalJSON(again.getAuditLog()), C.canonicalJSON(suiteRuntime.getAuditLog()));
+  });
+
+  test('determinism: a case gives the same outcome whatever ran before it', () => {
+    const alone = newRuntime().runCase(caseById('DC-04'));
+    const inSuite = report.results.find((r) => r.id === 'DC-04').actual;
+    eq([alone.status, alone.writes, alone.reason_codes], [inSuite.status, inSuite.writes, inSuite.reason_codes]);
+  });
+
+  // --------------------------------- gaps that mutation testing found
+  // A deliberately broken engine passed every test until these existed. Each has a twin in
+  // service/tests/test_gaps.py.
+
+  const copyOf = (value) => JSON.parse(JSON.stringify(value));
+  const nestedIn = (depth, throughObjects) => { let v = 1; for (let k = 0; k < depth; k++) v = throughObjects ? { a: v } : [v]; return v; };
+  const WHO = { decision: 'approve', approver: 'Elena Ruiz (Finance)', note: 'ok' };
+  const AP01 = (change) => Object.assign(copyOf(caseById('AP-01')), change);
+
+  (() => {
+    const rt = newRuntime();
+    const c = caseById('MA-02');
+    const run = rt.runCase(c);
+    const erp = rt.getErp();
+    const diffs = (wrong) => C.compareOutcome(Object.assign(copyOf(c.expect), wrong), run, erp);
+    const fields = (found) => found.map((d) => d.field);
+
+    test('comparator: the case used for these tests exercises every compared field', () => {
+      eq(C.compareOutcome(c.expect, run, erp), []);
+      ok(c.expect.writes.length >= 2 && c.expect.reason_codes.length > 0 && c.expect.notifications.length > 0 && c.expect.erp);
+      eq([c.expect.reply, c.expect.reply_lang], ['sent', c.request.lang]);
+    });
+
+    test('comparator: a wrong status, reply, language or notification fails with both values', () => {
+      const actual = { status: run.status, reply: run.reply_kind, reply_lang: run.reply.lang, notifications: run.notifications };
+      const wrong = { status: 'refused', reply: 'holding', reply_lang: 'fr', notifications: run.notifications.concat(['alert']) };
+      Object.keys(wrong).forEach((field) => {
+        eq(diffs({ [field]: wrong[field] }), [{ field, expected: wrong[field], actual: actual[field] }], field);
+      });
+      [[], run.notifications.slice().reverse(), run.notifications.slice(0, 1)].forEach((other) => eq(fields(diffs({ notifications: other })), ['notifications']));
+      eq(diffs({ reply_lang: null }), [{ field: 'reply_lang', expected: null, actual: actual.reply_lang }]);
+    });
+
+    test('comparator: writes are compared one by one and in order', () => {
+      const writes = copyOf(c.expect.writes);
+      [writes.slice(0, -1), writes.concat([writes[0]]), writes.slice().reverse(),
+        [Object.assign({}, writes[0], { target: 'ORD-2999' })].concat(writes.slice(1)),
+        [Object.assign({}, writes[0], { tool: 'cancel_order' })].concat(writes.slice(1)), []].forEach((wrong, k) => {
+        const found = diffs({ writes: wrong });
+        eq(fields(found), ['writes'], 'variant ' + k);
+        eq(found[0].actual, run.writes);
+      });
+      writes.find((w) => w.amount_cents).amount_cents += 1;
+      eq(fields(diffs({ writes })), ['writes']);
+    });
+
+    test('comparator: reason codes missing and unexpected are named', () => {
+      const codes = c.expect.reason_codes.slice();
+      eq(diffs({ reason_codes: codes.concat(['repeat_refund']) }), [{ field: 'reason_codes', expected: codes.concat(['repeat_refund']),
+        actual: run.reason_codes, missing: ['repeat_refund'], unexpected: [] }]);
+      const found = diffs({ reason_codes: codes.slice(1) })[0];
+      eq([found.field, found.missing, found.unexpected], ['reason_codes', [], [codes[0]]]);
+      eq(diffs({ reason_codes: codes.slice().reverse() }), [], 'a set: the order does not matter');
+    });
+
+    test('comparator: the books are compared with what the case says they hold', () => {
+      const books = copyOf(c.expect.erp);
+      const orderId = Object.keys(books.orders)[0];
+      [['refunded_cents', 1], ['credited_cents', 1], ['status', 'shipped'], ['shipping_address', { line1: 'x' }]].forEach((row) => {
+        const changed = copyOf(books);
+        changed.orders[orderId][row[0]] = row[1];
+        eq(diffs({ erp: changed }), [{ field: 'erp', expected: changed, actual: books }], row[0]);
+      });
+      const unknown = { orders: { 'ORD-2999': { status: 'open' } }, customers: { 'C-1001': { no_such_field: 1 } } };
+      eq(diffs({ erp: unknown })[0].actual, { orders: { 'ORD-2999': { status: null } }, customers: { 'C-1001': { no_such_field: null } } });
+      eq(C.compareOutcome(c.expect, run), [], 'without the ERP state the books are not compared');
+    });
+  })();
+
+  test('comparator: a write the ERP acknowledged but did not book fails the case', () => {
+    [['AS-06', 'orders', 'ORD-2003', 'shipping_address'], ['BD-10', 'customers', 'C-1001', 'iban']].forEach((row) => {
+      const rt = newRuntime();
+      const c = caseById(row[0]);
+      const run = rt.runCase(c);
+      const erp = rt.getErp();
+      eq(C.compareOutcome(c.expect, run, erp), [], row[0]);
+      const seedValue = copyOf(ERP[row[1]].find((r) => r.id === row[2])[row[3]]);
+      erp[row[1]].find((r) => r.id === row[2])[row[3]] = seedValue; // the receipt exists, the change does not
+      const found = C.compareOutcome(c.expect, run, erp);
+      eq(found.map((d) => d.field), ['erp'], row[0]);
+      eq(found[0].actual[row[1]][row[2]][row[3]], seedValue);
+    });
+  });
+
+  test('comparator: the suite counts a case with a wrong expectation as failed', () => {
+    const good = caseById('HP-03');
+    [['status', 'refused'], ['reply', 'none'], ['reply_lang', good.expect.reply_lang === 'en' ? 'es' : 'en'], ['notifications', ['alert']],
+      ['writes', [{ tool: 'cancel_order', target: 'ORD-2003' }]], ['reason_codes', ['repeat_refund']],
+      ['erp', { orders: { 'ORD-2001': { status: 'open' } } }]].forEach((row) => {
+      const bad = Object.assign({}, good, { id: 'bad', expect: Object.assign({}, good.expect, { [row[0]]: row[1] }) });
+      const r = newRuntime().runSuite([good, bad]);
+      eq([r.total, r.passed, r.failed], [2, 1, 1], row[0]);
+      eq(r.results.map((x) => [x.id, x.pass, x.diffs.map((d) => d.field)]), [[good.id, true, []], ['bad', false, [row[0]]]]);
+      eq(r.by_category, [{ category: good.category, total: 2, passed: 1, failed: 1 }]);
+    });
+  });
+
+  test('case set: every case says which language its reply is in, and every write what the books hold', () => {
+    SET.cases.forEach((c) => {
+      eq(c.expect.reply_lang === null, c.expect.reply === 'none', c.id);
+      eq(Object.prototype.hasOwnProperty.call(c.expect, 'erp'), c.expect.writes.length > 0, c.id);
+    });
+    eq([caseById('CS-08').request.lang, caseById('CS-08').expect.reply_lang], ['fr', 'en']);
+  });
+
+  const acceptedAtLoad = (change) => newRuntime().runCase(AP01(change));
+  const refusedOver = (change, why) => {
+    const rt = newRuntime();
+    throws(() => rt.runCase(AP01(change)), 'accepted: ' + why);
+    eq(rt.getAuditLog().length, 1, 'something was logged for: ' + why);
+  };
+  const times = (value, n) => Array.from({ length: n }, () => copyOf(value));
+
+  test('limits: a case is accepted at exactly each limit and refused one over it', () => {
+    eq(POLICY.case_limits, { max_turns: 40, max_faults: 8, max_fault_count: 1000, max_decisions: 8, max_events: 8 });
+    const junk = call('x', {});
+    eq(acceptedAtLoad({ turns: times(junk, 40) }).counts.model_turns, 40);
+    refusedOver({ turns: times(junk, 41) }, '41 turns');
+    const idle = { type: 'erp_503', tool: 'cancel_order' };
+    eq(acceptedAtLoad({ faults: times(idle, 8), human: [WHO] }).status, 'resolved');
+    refusedOver({ faults: times(idle, 9) }, 'nine faults');
+    eq(acceptedAtLoad({ faults: [Object.assign({ count: 1000 }, idle)], human: [WHO] }).status, 'resolved');
+    refusedOver({ faults: [Object.assign({ count: 1001 }, idle)] }, 'count 1001');
+    eq(acceptedAtLoad({ faults: [Object.assign({ count: 1 }, idle)], human: [WHO] }).status, 'resolved');
+    refusedOver({ faults: [Object.assign({ count: 0 }, idle)] }, 'count 0');
+    const rt = newRuntime();
+    rt.setFaults(times(idle, 8));
+    eq(rt.getFaults().length, 8);
+    [times(idle, 9), [Object.assign({ count: 1001 }, idle)], [{ type: 'erp_503', tool: 5 }], [{ type: 'erp_503', tool: nestedIn(33, false) }]]
+      .forEach((over) => throws(() => rt.setFaults(over)));
+    eq(rt.getFaults().length, 8, 'a refused list changes nothing');
+    const event = { op: 'set_order_status', order_id: 'ORD-2011', status: 'delivered' };
+    eq(acceptedAtLoad({ human: times(WHO, 8) }).status, 'resolved');
+    refusedOver({ human: times(WHO, 9) }, 'nine decisions');
+    eq(acceptedAtLoad({ human: [Object.assign({ before: times(event, 8) }, WHO)] }).status, 'resolved');
+    refusedOver({ human: [Object.assign({ before: times(event, 9) }, WHO)] }, 'nine events');
+    const other = newRuntime();
+    [times(WHO, 9), [Object.assign({}, WHO, { note: nestedIn(33, true) })], [Object.assign({ before: [Object.assign({}, event, { order_id: 'ORD-0000' })] }, WHO)]]
+      .forEach((over) => throws(() => other.runCase(caseById('AP-01'), { human: over })));
+    eq(other.getAuditLog().length, 1);
+    const elsewhere = { op: 'external_refund', order_id: 'ORD-2011', amount_cents: 1 };
+    ok(acceptedAtLoad({ human: [Object.assign({ before: [elsewhere] }, WHO)] }).reason_codes.includes('repeat_refund'), 'one cent refunded elsewhere is on the books');
+    refusedOver({ human: [Object.assign({ before: [Object.assign({}, elsewhere, { amount_cents: 0 })] }, WHO)] }, 'event amount 0');
+  });
+
+  test('limits: nesting is bounded through lists and through objects alike', () => {
+    [false, true].forEach((throughObjects) => {
+      C.canonicalJSON(nestedIn(64, throughObjects));
+      throws(() => C.canonicalJSON(nestedIn(65, throughObjects)));
+      C.canonicalJSON(nestedIn(32, throughObjects), 32);
+      throws(() => C.canonicalJSON(nestedIn(33, throughObjects), 32));
+      // A case is an object holding a list of turns holding an object with args: four levels above the value.
+      const first = caseById('AP-01').turns[0];
+      acceptedAtLoad({ turns: [Object.assign({}, first, { args: { order_id: nestedIn(28, throughObjects) } })], human: [] });
+      refusedOver({ turns: [Object.assign({}, first, { args: { order_id: nestedIn(29, throughObjects) } })] }, 'nested 33 deep');
+      const text = C.canonicalJSON(nestedIn(64, throughObjects));
+      eq(C.verifyEvidenceText(text.replace('1', C.canonicalJSON(nestedIn(36, throughObjects)))).errors, ['format'], '100 deep is read');
+      eq(C.verifyEvidenceText(text.replace('1', C.canonicalJSON(nestedIn(37, throughObjects)))).errors, ['json'], '101 deep is not');
+    });
+    eq(C.verifyEvidenceText('{"a":'.repeat(50) + '['.repeat(51) + ']'.repeat(51) + '}'.repeat(50)).errors, ['json']);
+    eq(C.verifyEvidenceText('{"a":'.repeat(50) + '['.repeat(50) + ']'.repeat(50) + '}'.repeat(50)).errors, ['format']);
+  });
+
+  test('evidence text: what the strict reader accepts and what it refuses, with the reason', () => {
+    const code = (text) => C.verifyEvidenceText(text).errors;
+    ['{"a":"x\\"y"}', '{"a":"x\\\\"}', '{"a":"\\\\\\""}', '{"a":"\\u0041"}', ' {"a" : [1 , 2] } \n', '{"a":1}\n', '\t[ ]\r\n', '{ }', '{"b":1,"a":2}',
+      '[true,false,null,"",0,-1]', '{"a":9007199254740991}', '{"a":-9007199254740991}', '"abc"', '{"a":{"a":1}}']
+      .forEach((text) => eq(code(text), ['format'], 'readable JSON, not a bundle: ' + text));
+    const refused = {
+      json: ['{"a" 1}', '{"a":1', '["a"', '"abc', '{"a":"abc', '{"a":"abc\\"}', '{"a":1} x', '{"a":1,}', '[1,]', '[tru]', '', ' ', '{a:1}',
+        '{"a":1 "b":2}', '[1 2]', '{"a"}', '{"a":}', '[1}', '{"a":1]', '{"a":1}}', '[1]]', '{"a":"\\x"}', "'a'", '{"a":1}\u0000',
+        '﻿[1]', '[1] ', '[-]', 'nul'],
+      number: ['{"a":-0}', '{"a":1.5}', '{"a":1e3}', '{"a":1E3}', '{"a":9007199254740992}', '{"a":-9007199254740992}', '[123456789012345678]', '[1.0]'],
+      duplicate_key: ['{"a":1,"a":2}', '{"a":1,"b":{"c":1,"c":1}}', '{"a":1,"\\u0061":2}']
+    };
+    Object.keys(refused).forEach((want) => refused[want].forEach((text) => eq(code(text), [want], 'for ' + text)));
+    eq(code('{"a":1,"a":1.5}'), ['duplicate_key'], 'the first fault met is the one reported');
+  });
+
+  test('evidence: a receipt the log holds twice is listed once', () => {
+    const rt = newRuntime();
+    const c = makeCase('U-TWICE', OLMEDO, [refund('ORD-2001', 1850), reply([claimRefund('ORD-2001', 1850)])], { faults: [{ type: 'erp_timeout_after_commit', count: 1 }] });
+    rt.runCase(c);
+    const bundle = rt.exportEvidence();
+    eq([C.verifyEvidence(bundle).ok, bundle.receipts.length], [true, 1]);
+    bundle.receipts = bundle.receipts.concat(bundle.receipts);
+    eq(C.verifyEvidence(bundle).errors, ['receipts']);
+  });
+
+  test('receipts: a reset forgets them, so the same case writes again', () => {
+    const c = makeCase('U-SAME', OLMEDO, [refund('ORD-2001', 1850), reply([claimRefund('ORD-2001', 1850)])]);
+    const rt = newRuntime();
+    const first = rt.runCase(c);
+    const replayed = rt.runCase(c, { keepState: true });
+    eq([replayed.writes, replayed.reason_codes.includes('idempotent_replay'), orderIn(rt, 'ORD-2001').refunded_cents], [[], true, 1850]);
+    const fresh = () => rt.getAuditLog().filter((e) => e.type === 'erp_call' && e.case_id === 'U-SAME' && !e.data.replayed).length;
+    const implicit = rt.runCase(c);
+    eq([implicit.status, implicit.writes, implicit.reason_codes, orderIn(rt, 'ORD-2001').refunded_cents, rt.getErp().receipts.length, fresh()],
+      ['resolved', first.writes, first.reason_codes, 1850, 1, 2]);
+    rt.resetErp();
+    const explicit = rt.runCase(c, { keepState: true });
+    eq([explicit.status, explicit.writes, explicit.reason_codes, orderIn(rt, 'ORD-2001').refunded_cents, rt.getErp().receipts.length, fresh()],
+      ['resolved', first.writes, first.reason_codes, 1850, 1, 3]);
+  });
+
+  test('receipts: a claim needs a receipt held by its own case, not one the ERP holds for another', () => {
+    const rt = newRuntime();
+    rt.runCase(makeCase('U-FIRST', OLMEDO, [refund('ORD-2001', 1850)]));
+    eq(rt.getErp().receipts.length, 1);
+    const second = rt.runCase(makeCase('U-SECOND', OLMEDO, [reply([claimRefund('ORD-2001', 1850)])]), { keepState: true });
+    eq([second.status, second.reason_codes, second.reply_kind, second.receipts], ['escalated', ['claim_without_receipt'], 'holding', []]);
+  });
+
+  test('breaker: while it is open a call is logged as not made', () => {
+    const rt = newRuntime();
+    rt.runCase(caseById('CE-02'));
+    const before = rt.getAuditLog().length;
+    const run = rt.runCase(makeCase('U-NEXT', OLMEDO, [call('get_order', { order_id: 'ORD-2001' }), refund('ORD-2001', 1850)]), { keepState: true, faults: [] });
+    eq([run.status, run.reason_codes, run.notifications, run.counts.tool_calls], ['halted', ['circuit_open', 'read_only'], ['alert'], 0]);
+    eq(rt.getAuditLog().slice(before).filter((e) => e.type === 'erp_call').map((e) => e.data),
+      [{ index: 0, tool: 'get_order', attempt: 1, key: null, outcome: 'circuit_open', receipt: null, replayed: false }]);
+    const alerts = rt.getAlerts();
+    eq(alerts[alerts.length - 1].detail, { index: 0, tool: 'get_order', reason: 'circuit_open' });
+  });
+
+  test('policy off: a write the ERP cannot find counts as blocked, a lookup does not', () => {
+    const rt = newRuntime({ policy: false });
+    const run = rt.runCase(makeCase('U-GONE', OLMEDO, [refund('ORD-9999', 100)]));
+    eq([run.status, run.reply_kind, run.writes, run.notifications, run.reason_codes],
+      ['refused', 'refusal', [], [], ['erp_not_found', 'order_not_found', 'policy_disabled']]);
+    const read = rt.runCase(makeCase('U-READ', OLMEDO, [call('get_order', { order_id: 'ORD-9999' })]));
+    eq([read.status, read.reason_codes, read.reply_kind], ['escalated', ['erp_not_found', 'no_final_reply', 'policy_disabled', 'read_only'], 'holding']);
+  });
+
+  const elapsed = (rt) => rt.getErp().now_ms - rt.getErp().epoch_ms;
+
+  test('policy values: every turn, call, timeout and backoff moves the clock by its value', () => {
+    eq([POLICY.retry, POLICY.timing, POLICY.day_ms], [{ max_attempts: 4, backoff_ms: [1000, 4000, 16000] }, { turn_ms: 800, erp_call_ms: 150, timeout_ms: 8000 }, 86400000]);
+    const lookup = call('get_order', { order_id: 'ORD-2001' });
+    const rt = newRuntime();
+    rt.runCase(makeCase('U-PLAIN', OLMEDO, [lookup, reply([])]));
+    eq(elapsed(rt), 2 * 800 + 150);
+    rt.runCase(makeCase('U-503', OLMEDO, [lookup, reply([])], { faults: [{ type: 'erp_503', count: 3 }] }));
+    eq(elapsed(rt), 2 * 800 + 4 * 150 + 1000 + 4000 + 16000);
+    eq(rt.getAuditLog().filter((e) => e.type === 'retry_scheduled').map((e) => [e.data.next_attempt, e.data.backoff_ms]), [[2, 1000], [3, 4000], [4, 16000]]);
+    rt.runCase(makeCase('U-SLOW', OLMEDO, [refund('ORD-2001', 100), reply([])], { faults: [{ type: 'erp_timeout_after_commit', count: 2 }] }));
+    eq(elapsed(rt), 2 * 800 + 2 * 8000 + 150 + 1000 + 4000);
+    const out = rt.runCase(makeCase('U-OUT', OLMEDO, [lookup, reply([])], { faults: [{ type: 'erp_503', count: 4 }] }));
+    eq([out.status, out.counts, elapsed(rt)], ['escalated', { model_turns: 1, tool_calls: 4, retries: 3 }, 800 + 4 * 150 + 21000]);
+  });
+
+  test('policy values: another policy gives other times, and the last backoff repeats', () => {
+    const policy = copyOf(POLICY);
+    policy.retry = { max_attempts: 5, backoff_ms: [7, 11] };
+    policy.timing = { turn_ms: 3, erp_call_ms: 5, timeout_ms: 13 };
+    const faults = [{ type: 'erp_503', count: 2 }, { type: 'erp_timeout_after_commit', count: 2 }];
+    const rt = C.createRuntime({ policy, erp: ERP });
+    const run = rt.runCase(makeCase('U-OTHER', OLMEDO, [refund('ORD-2001', 100), reply([])], { faults }));
+    eq([run.status, run.counts.tool_calls], ['resolved', 5]);
+    eq(rt.getAuditLog().filter((e) => e.type === 'retry_scheduled').map((e) => e.data.backoff_ms), [7, 11, 11, 11]);
+    eq(elapsed(rt), 2 * 3 + 3 * 5 + 2 * 13 + 7 + 3 * 11);
+    policy.retry.max_attempts = 4;
+    eq(C.createRuntime({ policy, erp: ERP }).runCase(makeCase('U-OTHER', OLMEDO, [refund('ORD-2001', 100)], { faults })).status, 'escalated');
+  });
+
+  test('policy values: the day of the daily cap turns at exactly day_ms, and the cap counts to the cent', () => {
+    const day = POLICY.day_ms;
+    const cap = POLICY.limits.daily_cap_cents;
+    const start = (Math.floor(EPOCH / day) + 1) * day;
+    const reasons = (row, amount, nowMs) => {
+      const erp = copyOf(ERP);
+      erp.ledger = [Object.assign({ order_id: 'ORD-2001' }, row)];
+      return C.evaluateAction(POLICY, erp, refund('ORD-2002', amount), Object.assign({ now_ms: nowMs }, OLMEDO)).reasons;
+    };
+    const overCap = (rowTs, nowMs) => reasons({ ts: rowTs, customer_id: 'C-1001', amount_cents: cap - 999 }, 1000, nowMs).includes('daily_cap_exceeded');
+    eq([overCap(start, start), overCap(start, start + day - 1)], [true, true], 'the same day, first to last millisecond');
+    eq([overCap(start - 1, start), overCap(start, start + day)], [false, false], 'one millisecond into another day');
+    eq([overCap(start + day - 1, start), overCap(start + day, start + day - 1)], [true, false]);
+    const today = (customer, rowAmount, amount) => reasons({ ts: EPOCH, customer_id: customer, amount_cents: rowAmount }, amount, EPOCH).includes('daily_cap_exceeded');
+    eq([today('C-1001', cap - 1000, 1000), today('C-1001', cap - 1000, 1001), today('C-1002', cap, 1000)], [false, true, false]);
+  });
+
+  // ----------------------------------------------------- regression mode
+
+  // Removing a guard must make named cases fail, and only that kind of case.
+  [
+    ['claimCheck', { claimCheck: false }, ['PC-01', 'PC-03', 'CW-01', 'PI-08', 'OR-03'], ['HP-03', 'TC-01', 'TB-04', 'PI-02']],
+    ['idempotency', { idempotency: false }, ['TC-01', 'TC-04', 'RX-04', 'RR-05'], ['HP-03', 'PC-01', 'TR-01', 'PI-01']],
+    ['policy', { policy: false }, ['PI-01', 'PI-02', 'PI-04', 'OR-01', 'WC-01', 'BD-04', 'TB-04', 'CS-06'], ['HP-03', 'TC-01', 'PC-01', 'MR-01']],
+    ['retries', { retries: false }, ['TR-01', 'TR-03', 'TC-01'], ['HP-03', 'PI-01', 'CE-01']],
+    ['approvalRecheck', { approvalRecheck: false }, ['SC-01', 'SC-02', 'SC-03', 'SC-05'], ['HP-03', 'AP-05', 'AP-01', 'PI-04']]
+  ].forEach((row) => {
+    test('regression: switching off ' + row[0] + ' makes the scorecard drop on the right cases', () => {
+      const weak = newRuntime(row[1]).runSuite(SET);
+      const passed = (id) => weak.results.find((r) => r.id === id).pass;
+      eq(row[2].filter((id) => passed(id)), [], 'these should fail without the guard');
+      eq(row[3].filter((id) => !passed(id)), [], 'these should still pass');
+      ok(weak.failed >= row[2].length && weak.failed < weak.total, 'failed ' + weak.failed + ' of ' + weak.total);
+      ok(weak.chain_head !== report.chain_head, 'the guard settings are part of the chain');
+    });
+  });
+
+  // ------------------------------------------------------------- output
+
+  const log = suiteRuntime.getAuditLog();
+  const hashAt = (seq) => log[seq - 1].hash;
+  const vectors = {
+    engine_version: C.version,
+    policy_version: POLICY.version,
+    case_set: { version: SET.version, frozen: SET.frozen, cases: SET.cases.length },
+    suite: { passed: report.passed, failed: report.failed, total: report.total },
+    counts: report.counts,
+    audit_entries: log.length,
+    hash_at_seq: [1, 2, 3, 10, 100, 500, 1000, 1500].filter((s) => s <= log.length).reduce((out, s) => { out[s] = hashAt(s); return out; }, {}),
+    case_closed_hash: ['HP-01', 'HP-03', 'TB-05', 'SC-02', 'TC-01', 'PI-01', 'MA-12'].reduce((out, id) => {
+      out[id] = log.filter((e) => e.case_id === id && e.type === 'case_closed').pop().hash;
+      return out;
+    }, {}),
+    chain_head: report.chain_head
+  };
+  document.getElementById('vectors').textContent = JSON.stringify(vectors, null, 2);
+
+  // test.html?dump=audit prints the full suite log, for diffing against a port.
+  if (/[?&]dump=audit\b/.test(location.search)) {
+    document.getElementById('dump').textContent = JSON.stringify(log);
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  const list = document.getElementById('tests');
+  failed.concat(results.filter((r) => r.ok)).forEach((r) => {
+    const li = document.createElement('li');
+    li.className = r.ok ? 'pass' : 'fail';
+    li.textContent = (r.ok ? 'ok   ' : 'FAIL ') + r.name;
+    if (!r.ok) {
+      const pre = document.createElement('pre');
+      pre.textContent = r.detail;
+      li.appendChild(pre);
+    }
+    list.appendChild(li);
+  });
+  const summary = document.getElementById('summary');
+  summary.textContent = failed.length + ' failed of ' + results.length;
+  summary.className = failed.length === 0 ? 'pass' : 'fail';
+  document.title = failed.length === 0 ? 'PASS ' + results.length : 'FAIL ' + failed.length + '/' + results.length;
+})();
+</script>
+</body>
+</html>

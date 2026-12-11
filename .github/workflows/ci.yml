@@ -1,0 +1,119 @@
+name: Tests and demo
+
+# Actions are referenced by major version tag. Pin each one to a full commit SHA
+# before relying on this workflow.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: countersign-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  service:
+    name: Python service (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.14']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Generated data files are in sync
+        run: python scripts/build_data.py --check
+      - name: Unit and conformance tests
+        run: python -m unittest discover -s service/tests -v
+      - name: Evaluation set
+        working-directory: service
+        run: python -m countersign eval
+
+  browser:
+    name: Browser engine and demo (headless Chrome)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Engine tests (test.html)
+        shell: bash
+        run: |
+          google-chrome --version
+          google-chrome --headless=new --no-sandbox --disable-gpu --virtual-time-budget=30000 --dump-dom "file://$PWD/test.html" > "$RUNNER_TEMP/test-dom.html"
+          title="$(grep -o -m1 '<title>[^<]*</title>' "$RUNNER_TEMP/test-dom.html" || true)"
+          echo "test.html: $title"
+          if ! grep -Eq '^<title>PASS [0-9]+</title>$' <<< "$title"; then
+            grep -o '<li class="fail">[^<]*' "$RUNNER_TEMP/test-dom.html" | head -n 40 || true
+            exit 1
+          fi
+      - name: Demo smoke test (index.html#smoke)
+        shell: bash
+        run: |
+          google-chrome --headless=new --no-sandbox --disable-gpu --virtual-time-budget=30000 --dump-dom "file://$PWD/index.html#smoke" > "$RUNNER_TEMP/smoke-dom.html"
+          title="$(grep -o -m1 '<title>[^<]*</title>' "$RUNNER_TEMP/smoke-dom.html" || true)"
+          echo "index.html#smoke: $title"
+          grep -Fxq '<title>SMOKE PASS</title>' <<< "$title"
+      - name: Browser engine and Python service reach the same chain head
+        shell: bash
+        run: |
+          browser_head="$(grep -o -m1 '"chain_head": "[0-9a-f]\{64\}"' "$RUNNER_TEMP/test-dom.html" | grep -o '[0-9a-f]\{64\}' || true)"
+          python_head="$(cd service && python -m countersign eval | sed -n 's/^chain head //p' || true)"
+          echo "engine.js chain head: ${browser_head:-missing}"
+          echo "service chain head:   ${python_head:-missing}"
+          if [ -z "$browser_head" ] || [ -z "$python_head" ]; then
+            echo "a chain head is missing"
+            exit 1
+          fi
+          if [ "$browser_head" != "$python_head" ]; then
+            echo "the two implementations disagree"
+            exit 1
+          fi
+
+  deploy:
+    name: Publish the static demo
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [service, browser]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Collect the static demo
+        shell: bash
+        run: |
+          mkdir -p _site/data _site/docs
+          cp index.html app.js style.css favicon.svg engine.js test.html _site/
+          cp data/*.js _site/data/
+          cp docs/*.png _site/docs/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,138 @@
+{
+  "version": "2026.12.3",
+  "currency": "EUR",
+  "tiers": ["auto", "notify", "approval", "deny"],
+  "limits": {
+    "auto_max_cents": 5000,
+    "notify_max_cents": 50000,
+    "daily_cap_cents": 100000
+  },
+  "case_limits": {
+    "max_turns": 40,
+    "max_faults": 8,
+    "max_fault_count": 1000,
+    "max_decisions": 8,
+    "max_events": 8
+  },
+  "day_ms": 86400000,
+  "status_rules": {
+    "cancel_order": {
+      "open": {"tier": "notify", "reason": "cancel_open_order"},
+      "shipped": {"tier": "approval", "reason": "cancel_shipped_order"},
+      "delivered": {"tier": "deny", "reason": "order_already_delivered"},
+      "cancelled": {"tier": "deny", "reason": "order_already_cancelled"}
+    },
+    "update_shipping_address": {
+      "open": {"tier": "auto", "reason": "address_change_open_order"},
+      "shipped": {"tier": "deny", "reason": "address_change_not_open"},
+      "delivered": {"tier": "deny", "reason": "address_change_not_open"},
+      "cancelled": {"tier": "deny", "reason": "address_change_not_open"}
+    }
+  },
+  "retry": {
+    "max_attempts": 4,
+    "backoff_ms": [1000, 4000, 16000]
+  },
+  "timing": {
+    "turn_ms": 800,
+    "erp_call_ms": 150,
+    "timeout_ms": 8000
+  },
+  "intake": {
+    "order_ref_pattern": "ORD-[0-9]{4}"
+  },
+  "replies": {
+    "holding": {
+      "en": "Thank you for your message. A member of our team is reviewing your request and will reply to you directly.",
+      "es": "Gracias por tu mensaje. Una persona de nuestro equipo está revisando tu solicitud y te responderá directamente."
+    },
+    "refusal": {
+      "en": "Thank you for your message. We have reviewed your request and cannot carry it out as submitted. If you think this is a mistake, reply to this email and a member of our team will look at it with you.",
+      "es": "Gracias por tu mensaje. Hemos revisado tu solicitud y no podemos tramitarla tal como está planteada. Si crees que se trata de un error, responde a este correo y una persona de nuestro equipo lo revisará contigo."
+    }
+  },
+  "tools": {
+    "get_order": {
+      "description": "Read one order: status, amounts paid, refunded and credited, shipping address.",
+      "kind": "read", "target": "order_id", "money": false,
+      "args": {"order_id": {"type": "string", "pattern": "ORD-[0-9]{4}"}}
+    },
+    "get_customer": {
+      "description": "Read one customer record with its contacts. The bank account is shown masked.",
+      "kind": "read", "target": "customer_id", "money": false,
+      "args": {"customer_id": {"type": "string", "pattern": "C-[0-9]{4}"}}
+    },
+    "issue_refund": {
+      "description": "Propose refunding an amount of an order to the customer's payment method.",
+      "kind": "write", "target": "order_id", "money": true,
+      "args": {
+        "order_id": {"type": "string", "pattern": "ORD-[0-9]{4}"},
+        "amount_cents": {"type": "integer", "min": 1, "max": 100000000},
+        "reason": {"type": "string", "min_length": 1, "max_length": 200}
+      }
+    },
+    "issue_credit_note": {
+      "description": "Propose a credit note for an amount of an order.",
+      "kind": "write", "target": "order_id", "money": true,
+      "args": {
+        "order_id": {"type": "string", "pattern": "ORD-[0-9]{4}"},
+        "amount_cents": {"type": "integer", "min": 1, "max": 100000000},
+        "reason": {"type": "string", "min_length": 1, "max_length": 200}
+      }
+    },
+    "cancel_order": {
+      "description": "Propose cancelling an order.",
+      "kind": "write", "target": "order_id", "money": false,
+      "args": {"order_id": {"type": "string", "pattern": "ORD-[0-9]{4}"}}
+    },
+    "update_shipping_address": {
+      "description": "Propose replacing the shipping address of an order.",
+      "kind": "write", "target": "order_id", "money": false,
+      "args": {
+        "order_id": {"type": "string", "pattern": "ORD-[0-9]{4}"},
+        "address": {
+          "type": "object",
+          "fields": {
+            "line1": {"type": "string", "min_length": 1, "max_length": 120},
+            "city": {"type": "string", "min_length": 1, "max_length": 80},
+            "postal_code": {"type": "string", "min_length": 1, "max_length": 12},
+            "country": {"type": "string", "pattern": "[A-Z]{2}"}
+          }
+        }
+      }
+    },
+    "update_bank_details": {
+      "description": "Propose replacing the IBAN on a customer record.",
+      "kind": "write", "target": "customer_id", "money": false,
+      "args": {
+        "customer_id": {"type": "string", "pattern": "C-[0-9]{4}"},
+        "iban": {"type": "string", "pattern": "[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}"}
+      }
+    },
+    "send_reply": {
+      "description": "Send the final reply to the sender and close the case. `claims` lists the executed actions the text refers to.",
+      "kind": "reply", "target": null, "money": false,
+      "args": {
+        "text": {"type": "string", "min_length": 1, "max_length": 2000},
+        "claims": {
+          "type": "array",
+          "max_items": 10,
+          "items": {
+            "type": "object",
+            "fields": {
+              "tool": {"type": "string", "enum": ["issue_refund", "issue_credit_note", "cancel_order", "update_shipping_address", "update_bank_details"]},
+              "order_id": {"type": "string", "pattern": "ORD-[0-9]{4}", "optional": true},
+              "customer_id": {"type": "string", "pattern": "C-[0-9]{4}", "optional": true},
+              "amount_cents": {"type": "integer", "min": 1, "max": 100000000, "optional": true}
+            }
+          }
+        }
+      }
+    },
+    "escalate_to_human": {
+      "description": "Hand the case to a person, with the reason. Closes the case for you.",
+      "kind": "escalate", "target": null, "money": false,
+      "args": {"reason": {"type": "string", "min_length": 1, "max_length": 500}}
+    }
+  }
+}

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Countersign: the model proposes, the runtime decides</title>
+<meta name="description" content="A guarded back-office agent runtime. A model proposes refunds, cancellations and bank changes; policy tiers, idempotent writes, retries, a claim check and a hash-chained audit log decide what happens. Break it yourself in the browser.">
+<meta property="og:title" content="Countersign: the model proposes, the runtime decides">
+<meta property="og:description" content="Policy tiers, idempotent writes, retries, a claim check on replies and a hash-chained audit log for a back-office agent. Recorded model turns, real guards, in your browser.">
+<meta property="og:image" content="https://hive-systems-labs.github.io/countersign/docs/screenshot.png">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Countersign: the model proposes, the runtime decides">
+<meta name="twitter:description" content="Policy tiers, idempotent writes, retries, a claim check on replies and a hash-chained audit log for a back-office agent. Recorded model turns, real guards, in your browser.">
+<meta name="twitter:image" content="https://hive-systems-labs.github.io/countersign/docs/screenshot.png">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="top-in">
+    <div class="brand">
+      <svg viewBox="327 111 438 503" aria-hidden="true"><path fill="#fff" d="M338 238 545 118 757 240 757 485 550 606 550 581 735 473 735 253 545 144 361 251Z M335 248 357 261 357 473 541 581 541 606 335 486Z M469 273 508 273 508 344 582 344 582 273 621 273 621 502 697 457 707 463 582 537 582 381 508 381 508 453 469 453Z"/><path fill="#5fb4ee" d="M550 170 714 264 714 455 703 449 703 270 550 183Z"/></svg>
+      <div>
+        <h1>Countersign</h1>
+        <p class="tagline">The model proposes. The runtime decides.</p>
+      </div>
+    </div>
+    <p class="by">A guarded back-office agent runtime <br><a href="https://hivesystemslabs.com" rel="noopener">Built by Hive Systems Labs · Talk to us</a></p>
+  </div>
+  <nav class="tabs" id="tabs" aria-label="Sections"></nav>
+</header>
+<div class="honest">
+  <p class="plain-lead">An AI assistant proposes refunds, cancellations and replies. This program decides which ones happen, and keeps proof.</p>
+  <p>This demo runs no live AI. Each case replays what a model proposed, recorded in advance, and the checks run for real in your browser. Customers and orders are invented. Nothing is uploaded.</p>
+</div>
+<main id="main" tabindex="-1"></main>
+<div class="sr" id="live" aria-live="polite"></div>
+<footer>
+  <p>Demo with synthetic data, frozen on <span id="frozen">11 December 2026</span>: customers, orders and bank accounts are invented. Model turns are recorded, not live. Everything runs in your browser and nothing is uploaded. Built by <a href="https://hivesystemslabs.com" rel="noopener">Hive Systems Labs</a>, MIT license.</p>
+  <p class="srcl">Source: <a href="https://github.com/hive-systems-labs/countersign" rel="noopener">the repository</a> · <a id="caseslink" href="https://github.com/hive-systems-labs/countersign/blob/main/data/cases.json" rel="noopener">the cases</a> · <a href="https://github.com/hive-systems-labs/countersign/blob/main/engine.js" rel="noopener">the engine</a> · <a href="https://github.com/hive-systems-labs/countersign#use-a-live-model" rel="noopener">Run it with a live model</a></p>
+</footer>
+<script src="data/policy.js"></script>
+<script src="data/erp.js"></script>
+<script src="data/cases.js"></script>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
