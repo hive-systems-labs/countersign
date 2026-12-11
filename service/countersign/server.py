@@ -457,6 +457,15 @@ class Handler(BaseHTTPRequestHandler):
         self._reader.deadline = time.monotonic() + self.header_seconds
         super().handle_one_request()
 
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        if self.request_version == "HTTP/0.9":
+            # "GET /path" with no version: the base class would go on without any headers.
+            self.send_error(400, "the request line needs an HTTP version")
+            return False
+        return True
+
     def log_message(self, format: str, *args: Any) -> None:
         if not self.quiet:
             super().log_message(format, *args)
@@ -465,6 +474,10 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8", "backslashreplace")
         # The read deadline may have left the socket with almost no time; writing gets its own.
         self.connection.settimeout(self.body_seconds)
+        # Every answer is a complete HTTP/1.1 response. The base class skips the status line and
+        # the headers while request_version is "HTTP/0.9", which is its value until a version has
+        # been parsed (before Python 3.12 also for a request line it could not read at all).
+        self.request_version = self.protocol_version
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))

@@ -194,7 +194,7 @@ python -m countersign eval
 
 The first command confirms that the generated data files match the case generator. The last one prints the pass count and the chain head.
 
-Current figures, all in this one place: the evaluation set has 212 cases; `test.html` runs 394 checks; the Python suite has 253 tests; the chain head of the full evaluation starts with `1831e599`, and `test.html` prints the same value under "Conformance vectors".
+Current figures, all in this one place: the evaluation set has 212 cases; `test.html` runs 394 checks; the Python suite has 254 tests; the chain head of the full evaluation starts with `1831e599`, and `test.html` prints the same value under "Conformance vectors".
 
 The CI workflow is set up to run the Python steps on Linux and Windows, run `test.html` and the smoke test in headless Chrome, compare the chain head of the two implementations, and then publish the static demo from the `main` branch. It has not run yet. Publishing needs GitHub Pages enabled in the repository settings with the source set to "GitHub Actions".
 

@@ -205,6 +205,32 @@ class Basics(ApiTestCase):
         response.begin()
         self.assertEqual((response.status, json.loads(response.read())["error"]["code"]), (400, "bad_request"))
 
+    def test_an_answer_is_a_full_response_even_when_no_http_version_was_parsed(self):
+        """Before Python 3.12 http.server reports a request line it cannot read while request_version
+        is still "HTTP/0.9", and then writes neither status line nor headers. Forced here, so that
+        every Python runs that path."""
+        for line in (b"NONSENSE\r\n\r\n", b"GET /v1/health\r\n\r\n"):
+            with self.subTest(line=line):
+                handler = self.server.RequestHandlerClass.__new__(self.server.RequestHandlerClass)
+                handler.rfile, handler.wfile = io.BytesIO(line), io.BytesIO()
+                handler.connection, handler.client_address, handler.server = mock.Mock(**{"recv.return_value": b""}), ("127.0.0.1", 0), self.server
+                handler.raw_requestline, handler.close_connection = line.split(b"\n")[0] + b"\n", True
+                handler.request_version, handler.command, handler.requestline = "HTTP/0.9", None, ""
+                handler.send_error(400, "Bad request syntax ('NONSENSE')")
+                answer = http.client.HTTPResponse(mock.Mock(makefile=lambda *a, **k: io.BytesIO(handler.wfile.getvalue())))
+                answer.begin()
+                self.assertEqual((answer.version, answer.status, answer.getheader("Content-Type"), answer.getheader("Connection")),
+                                 (11, 400, "application/json; charset=utf-8", "close"))
+                self.assertEqual(json.loads(answer.read())["error"]["code"], "bad_request")
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=CLIENT_TIMEOUT)
+        self.addCleanup(connection.close)
+        connection.connect()
+        connection.sock.sendall(b"GET /v1/health\r\n\r\n")  # a version-less request line, as HTTP/0.9 had them
+        response = http.client.HTTPResponse(connection.sock)
+        response.begin()
+        self.assertEqual((response.version, response.status, response.getheader("Content-Type")), (11, 400, "application/json; charset=utf-8"))
+        self.assertEqual(json.loads(response.read())["error"], {"code": "bad_request", "message": "the request line needs an HTTP version"})
+
 
 class Cases(ApiTestCase):
     def test_submit_runs_the_case_and_returns_its_timeline(self):
